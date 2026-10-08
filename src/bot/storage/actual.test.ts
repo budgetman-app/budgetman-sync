@@ -15,6 +15,17 @@ jest.mock("../../utils/logger.js", () => ({ createLogger: () => jest.fn() }));
 jest.mock("@actual-app/api", () => {
   let store: any[] = [];
   let idCounter = 0;
+  // Payees: importTransactions resolves payee_name -> a payee id (find-or-create)
+  // and records imported_payee, as Actual does.
+  const payees: { id: string; name: string }[] = [];
+  const payeeIdFor = (name: string) => {
+    let p = payees.find((x) => x.name === name);
+    if (!p) {
+      p = { id: `p${payees.length + 1}`, name };
+      payees.push(p);
+    }
+    return p.id;
+  };
   return {
     init: jest.fn(async () => {}),
     downloadBudget: jest.fn(async () => {}),
@@ -32,6 +43,9 @@ jest.mock("@actual-app/api", () => {
           cleared: false,
           notes: "",
           ...e,
+          ...(e.payee_name
+            ? { payee: payeeIdFor(e.payee_name), imported_payee: e.payee_name }
+            : {}),
           account: accountId,
         };
         store.push(row);
@@ -44,11 +58,16 @@ jest.mock("@actual-app/api", () => {
       if (row) Object.assign(row, fields);
       return [];
     }),
+    getPayees: jest.fn(async () => payees.map((p) => ({ ...p }))),
+    createPayee: jest.fn(async ({ name }: { name: string }) =>
+      payeeIdFor(name),
+    ),
     shutdown: jest.fn(async () => {}),
     utils: { amountToInteger: (n: number) => Math.round(n * 100) },
     __store: () => store,
     __reset: () => {
       store.length = 0;
+      payees.length = 0;
       idCounter = 0;
     },
   };
@@ -1306,6 +1325,45 @@ describe("ActualBudgetStorage FIBI-direct non-card credit dedup (pending->settle
     expect(rows[0].imported_id).toBe(before.imported_id);
     expect(rows[0].cleared).toBe(true);
     expect(rows[0].amount).toBe(before.amount);
+  });
+});
+
+describe("ActualBudgetStorage placeholder payee refresh (idempotent)", () => {
+  beforeEach(() => resetStore());
+
+  const settledCard = (description: string) =>
+    row({
+      description,
+      originalCurrency: "ILS",
+      originalAmount: -47.28,
+      chargedAmount: -47.28,
+      status: TransactionStatuses.Completed,
+      identifier: "V-SUPER",
+      uniqueId: "u-super",
+    });
+
+  it("refreshes a טרם נקלט payee once, then stops re-sending it", async () => {
+    await save([settledCard("טרם נקלט")]);
+    let rows = storeOf();
+    expect(rows).toHaveLength(1);
+    const placeholderPayee = rows[0].payee;
+
+    // The real merchant name arrives: refresh the payee.
+    await save([settledCard("סופר חנקין")]);
+    rows = storeOf();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].payee).not.toBe(placeholderPayee);
+    const payees = await (actualApi as any).getPayees();
+    expect(payees.find((p: any) => p.id === rows[0].payee).name).toBe(
+      "סופר חנקין",
+    );
+    expect(rows[0].imported_payee).toBe("טרם נקלט"); // untouched raw import
+
+    // Next run: a true no-op (the live bug re-sent the refresh every run).
+    const update = actualApi.updateTransaction as any;
+    update.mockClear();
+    await save([settledCard("סופר חנקין")]);
+    expect(update).not.toHaveBeenCalled();
   });
 });
 

@@ -34,13 +34,22 @@ export interface ExistingActualTx {
   date?: string;
   /** Raw imported payee text; only read to refresh a stale "טרם נקלט" placeholder. */
   imported_payee?: string | null;
+  /**
+   * The row's CURRENT payee name (resolved from its payee id). The placeholder
+   * refresh keys on this, not `imported_payee`: a refresh changes the payee but
+   * leaves imported_payee as the original "טרם נקלט", so keying on imported_payee
+   * re-sent the same refresh every run. When omitted (undefined) the planner falls
+   * back to `imported_payee` (legacy callers).
+   */
+  payee_name?: string | null;
 }
 
 /**
  * Isracard stamps this placeholder as the merchant when a charge settles before
  * its name resolves; a later scrape carries the real merchant. We refresh the
- * payee off that later scrape, but ONLY when the stored one is still the
- * placeholder — a real or owner-edited payee is never touched.
+ * payee off that later scrape, but ONLY when the row's current payee is still the
+ * placeholder — a real or owner-edited payee is never touched, and once refreshed
+ * the row is a no-op (idempotent).
  */
 export const PLACEHOLDER_PAYEE_RE = /^\s*טרם\s*נקלט\s*$/;
 export function isPlaceholderPayee(name: string | null | undefined): boolean {
@@ -389,9 +398,15 @@ export function planActualUpsert(
         // finalize it IN PLACE: flip cleared (and fix the date under
         // updateDateOnSettle) without touching amount/category/notes/imported_id.
         const dateOk = !options.updateDateOnSettle || prior.date === tx.date;
-        // Refresh a stale "טרם נקלט" placeholder to the now-resolved merchant.
+        // Refresh a stale "טרם נקלט" placeholder to the now-resolved merchant —
+        // only while the row's CURRENT payee is still the placeholder (so it runs
+        // once, and never overrides an owner-edited payee).
+        const currentPayee =
+          prior.payee_name !== undefined
+            ? prior.payee_name
+            : prior.imported_payee;
         const refreshPayee =
-          isPlaceholderPayee(prior.imported_payee) &&
+          isPlaceholderPayee(currentPayee) &&
           !isPlaceholderPayee(tx.payeeName) &&
           tx.payeeName.trim() !== ""
             ? tx.payeeName

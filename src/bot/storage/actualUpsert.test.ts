@@ -725,6 +725,43 @@ describe("placeholder payee refresh (טרם נקלט)", () => {
     expect(updates).toHaveLength(0);
   });
 
+  it("keys on the CURRENT payee: refreshes while it is still the placeholder", () => {
+    const { updates } = planActualUpsert(
+      [settled({ amount: -1050, payeeName: "סופר חנקין" })],
+      [settledRow({ payee_name: "טרם נקלט" })],
+    );
+    expect(updates).toEqual([{ id: "r", fields: { payeeName: "סופר חנקין" } }]);
+  });
+
+  it("is idempotent: once refreshed (imported_payee still the placeholder) it is a no-op", () => {
+    // The live bug: the refresh sets the payee, not imported_payee, so keying on
+    // imported_payee re-sent "payee resolved" on every run.
+    const { updates, report } = planActualUpsert(
+      [settled({ amount: -1050, payeeName: "סופר חנקין" })],
+      [settledRow({ payee_name: "סופר חנקין" })],
+    );
+    expect(updates).toHaveLength(0);
+    expect(report.some((l) => l.startsWith("payee resolved"))).toBe(false);
+  });
+
+  it("never overrides an owner-edited payee on a placeholder-imported row", () => {
+    const { updates } = planActualUpsert(
+      [settled({ amount: -1050, payeeName: "סופר חנקין" })],
+      [settledRow({ payee_name: "הסופר של השכונה" })],
+    );
+    expect(updates).toHaveLength(0);
+  });
+
+  it("a stuck (uncleared) row clears without a payee refresh once the payee is real", () => {
+    const { updates } = planActualUpsert(
+      [settled({ amount: -1050, payeeName: "סופר חנקין" })],
+      [settledRow({ cleared: false, payee_name: "סופר חנקין" })],
+    );
+    expect(updates).toHaveLength(1);
+    expect(updates[0].fields.cleared).toBe(true);
+    expect(updates[0].fields.payeeName).toBeUndefined();
+  });
+
   it("does not refresh when the incoming name is itself the placeholder", () => {
     const { updates } = planActualUpsert(
       [settled({ amount: -1050, payeeName: "טרם נקלט" })],

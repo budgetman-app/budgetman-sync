@@ -68,22 +68,31 @@ export class ActualBudgetStorage implements TransactionStorage {
   // of `fxOverrides`; both kinds of FIBI-held charge are CLEARED under
   // `clearOnFibiSettlement` (the FX one additionally carries FIBI's hold amount).
   private fibiDomesticHolds = new Set<TransactionRow>();
-  // payee name -> id cache for the placeholder-payee refresh (lazy-loaded).
+  // payee name <-> id caches for the placeholder-payee refresh (lazy-loaded).
   private payeeIdByName = new Map<string, string>();
+  private payeeNameById = new Map<string, string>();
 
   constructor(private config: MoneymanConfig) {}
+
+  /** Load the budget's payees once per storage instance (both directions). */
+  private async loadPayees(): Promise<void> {
+    if (this.payeeIdByName.size > 0 || this.payeeNameById.size > 0) return;
+    for (const p of (await actualApi.getPayees()) ?? []) {
+      if (!p?.id || !p?.name) continue;
+      this.payeeIdByName.set(p.name, p.id);
+      this.payeeNameById.set(p.id, p.name);
+    }
+  }
 
   /** Find-or-create a payee id for a name (cached). Used only to apply a
    * placeholder-payee refresh update. */
   private async resolvePayeeId(name: string): Promise<string> {
-    if (this.payeeIdByName.size === 0) {
-      for (const p of await actualApi.getPayees())
-        if (p?.name) this.payeeIdByName.set(p.name, p.id);
-    }
+    await this.loadPayees();
     const hit = this.payeeIdByName.get(name);
     if (hit) return hit;
     const id = await actualApi.createPayee({ name });
     this.payeeIdByName.set(name, id);
+    this.payeeNameById.set(id, name);
     return id;
   }
 
@@ -850,6 +859,9 @@ export class ActualBudgetStorage implements TransactionStorage {
         startDate,
         endDate,
       );
+      // Current payee names, so the placeholder refresh keys on the row's actual
+      // payee (idempotent) rather than its never-changing imported_payee.
+      await this.loadPayees();
       const existing: ExistingActualTx[] = existingRows.map((e) => ({
         id: e.id,
         imported_id: e.imported_id ?? null,
@@ -858,6 +870,7 @@ export class ActualBudgetStorage implements TransactionStorage {
         notes: e.notes ?? null,
         date: e.date, // for signature-key window matching
         imported_payee: e.imported_payee ?? null, // for placeholder refresh
+        payee_name: e.payee ? (this.payeeNameById.get(e.payee) ?? null) : null,
       }));
 
       // Actual matches imported_id across the whole account, not just the window
