@@ -74,7 +74,7 @@ jest.mock("@actual-app/api", () => {
 });
 
 import * as actualApi from "@actual-app/api";
-import { ActualBudgetStorage } from "./actual.js";
+import { ActualBudgetStorage, isActualDryRun } from "./actual.js";
 import { matchChargeDatesToGranular } from "../../scraper/cardChargeDates.js";
 import { toJerusalemDate } from "./dates.js";
 
@@ -1364,6 +1364,52 @@ describe("ActualBudgetStorage placeholder payee refresh (idempotent)", () => {
     update.mockClear();
     await save([settledCard("סופר חנקין")]);
     expect(update).not.toHaveBeenCalled();
+  });
+});
+
+describe("ActualBudgetStorage dry run (BUDGETMAN_ACTUAL_DRY_RUN)", () => {
+  beforeEach(() => resetStore());
+  afterEach(() => {
+    delete process.env.BUDGETMAN_ACTUAL_DRY_RUN;
+  });
+
+  it("isActualDryRun is opt-in and default-off", () => {
+    expect(isActualDryRun({})).toBe(false);
+    expect(isActualDryRun({ BUDGETMAN_ACTUAL_DRY_RUN: "" })).toBe(false);
+    expect(isActualDryRun({ BUDGETMAN_ACTUAL_DRY_RUN: "0" })).toBe(false);
+    expect(isActualDryRun({ BUDGETMAN_ACTUAL_DRY_RUN: "1" })).toBe(true);
+    expect(isActualDryRun({ BUDGETMAN_ACTUAL_DRY_RUN: "true" })).toBe(true);
+  });
+
+  it("plans adds and updates but writes nothing", async () => {
+    // Seed a pending row (real write), then dry-run its settlement + a new row.
+    await save([row({ status: TransactionStatuses.Pending, uniqueId: "u-p" })]);
+    const before = JSON.stringify(storeOf());
+    const imp = actualApi.importTransactions as any;
+    const upd = actualApi.updateTransaction as any;
+    imp.mockClear();
+    upd.mockClear();
+
+    process.env.BUDGETMAN_ACTUAL_DRY_RUN = "1";
+    await save([
+      row({
+        status: TransactionStatuses.Completed,
+        chargedAmount: -59.2,
+        identifier: "V",
+        uniqueId: "u-s",
+      }),
+      row({
+        description: "NEW SHOP",
+        originalAmount: -5,
+        chargedAmount: -15,
+        status: TransactionStatuses.Completed,
+        identifier: "V2",
+        uniqueId: "u-new",
+      }),
+    ]);
+    expect(imp).not.toHaveBeenCalled();
+    expect(upd).not.toHaveBeenCalled();
+    expect(JSON.stringify(storeOf())).toBe(before);
   });
 });
 

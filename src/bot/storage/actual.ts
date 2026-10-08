@@ -43,6 +43,17 @@ const FIBI_SETTLE_LAG_DAYS = 5;
 // same-amount collisions safe.
 const DOMESTIC_HOLD_WINDOW_DAYS = 5;
 
+/**
+ * budgetman dry-run (opt-in, default off): with `BUDGETMAN_ACTUAL_DRY_RUN=1` (or
+ * "true") the Actual provider computes and LOGS the full plan — every add and
+ * every update, with the existing row it would touch — but writes nothing (no
+ * import, no update, no payee creation). Used to vet a config change (e.g. a
+ * wider scrape window) against the live budget before it is allowed to write.
+ */
+export function isActualDryRun(env: NodeJS.ProcessEnv = process.env): boolean {
+  return /^(1|true|yes)$/i.test((env.BUDGETMAN_ACTUAL_DRY_RUN ?? "").trim());
+}
+
 /** Whole-day (today − date) in Asia/Jerusalem calendar days; negative if future. */
 function daysAgo(date: string, today: string): number {
   return (
@@ -164,7 +175,12 @@ export class ActualBudgetStorage implements TransactionStorage {
         transactionsByActualAccountId.get(actualAccountId)!.push(actualTx);
       }
 
-      if (transactionsByActualAccountId.size > 0) {
+      if (transactionsByActualAccountId.size > 0 && isActualDryRun()) {
+        for (const [id, list] of transactionsByActualAccountId)
+          logger(
+            `DRY RUN: would import ${list.length} transaction(s) into "${this.accountIdToNameMap.get(id) || id}" (nothing written)`,
+          );
+      } else if (transactionsByActualAccountId.size > 0) {
         await this.sendTransactionsToActual(
           transactionsByActualAccountId,
           stats,
@@ -816,6 +832,40 @@ export class ActualBudgetStorage implements TransactionStorage {
     };
   }
 
+  /** Log every planned add/update in full (dry-run only). */
+  private logDryRunPlan(
+    accountName: string,
+    plan: ReturnType<typeof planActualUpsert>,
+    existingRows: Array<{
+      id: string;
+      date: string;
+      amount: number;
+      cleared?: boolean;
+      imported_id?: string | null;
+      payee?: string | null;
+    }>,
+  ): void {
+    const fmt = (minor: number) => (minor / 100).toFixed(2);
+    const byId = new Map(existingRows.map((e) => [e.id, e]));
+    logger(
+      `[${accountName}] DRY RUN — nothing written. ${plan.adds.length} add, ${plan.updates.length} update:`,
+    );
+    for (const a of plan.adds) {
+      logger(
+        `[${accountName}] DRY RUN add: ${a.date} ${fmt(a.amount)} "${a.payee_name}" cleared=${a.cleared} imported_id=${a.imported_id}`,
+      );
+    }
+    for (const u of plan.updates) {
+      const e = byId.get(u.id);
+      const payee = e?.payee
+        ? (this.payeeNameById.get(e.payee) ?? e.payee)
+        : "";
+      logger(
+        `[${accountName}] DRY RUN update: ${e?.date} ${e ? fmt(e.amount) : "?"} "${payee}" cleared=${e?.cleared} imported_id=${e?.imported_id} -> ${JSON.stringify(u.fields)}`,
+      );
+    }
+  }
+
   /**
    * budgetman upsert path (opt-in via `actual.upsert`): match pending->settled on
    * the FX-stable key and update in place instead of duplicating. Pending rows are
@@ -897,6 +947,11 @@ export class ActualBudgetStorage implements TransactionStorage {
         `[${accountName}] upsert plan: ${plan.adds.length} add, ${plan.updates.length} update`,
       );
       for (const line of plan.report) logger(`[${accountName}] ${line}`);
+
+      if (isActualDryRun()) {
+        this.logDryRunPlan(accountName, plan, existingRows);
+        continue; // write nothing
+      }
       await onProgress(`Upserting transactions for account "${accountName}"`);
 
       if (plan.adds.length > 0) {
