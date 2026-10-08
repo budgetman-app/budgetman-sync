@@ -224,6 +224,17 @@ export interface PlanOptions {
    * their own date via the add path, independent of this flag.
    */
   updateDateOnSettle?: boolean;
+  /**
+   * Every imported_id already present in the account, regardless of date. The
+   * `existing` rows are only a date WINDOW around the scrape, but Actual matches
+   * an import's imported_id across the WHOLE account. A date-independent `sig_`
+   * key recurs (e.g. the same rent amount every month), so a slot that merely
+   * looks free inside the window can belong to an older row outside it — the add
+   * is then silently ignored by Actual. When supplied, new-id allocation and the
+   * "already posted" check also avoid these. Twin matching still uses only the
+   * windowed `existing` rows. Absent => windowed-only, as before.
+   */
+  takenImportedIds?: ReadonlySet<string>;
 }
 
 export function planActualUpsert(
@@ -249,6 +260,9 @@ export function planActualUpsert(
   }
 
   const consumed = new Set<string>(); // existing ids already matched this run
+  const taken = options.takenImportedIds;
+  const isTaken = (id: string): boolean =>
+    byImportedId.has(id) || Boolean(taken?.has(id));
   const usedNewIds = new Set<string>(); // imported_ids minted for adds this run
 
   const matchDateOf = (tx: IncomingTx): string => tx.matchDate ?? tx.date;
@@ -278,12 +292,13 @@ export function planActualUpsert(
   };
 
   // Pick a free imported_id for a new pending add, avoiding collision with an
-  // existing row OR another add this run that shares the base key (two genuinely
-  // distinct same-signature transactions out of window must coexist).
+  // existing row (anywhere in the account, when `takenImportedIds` is given) OR
+  // another add this run that shares the base key (two genuinely distinct
+  // same-signature transactions out of window must coexist).
   const allocImportedId = (baseKey: string): string => {
     let slot = 0;
     let id = slotImportedId(baseKey, slot);
-    while (byImportedId.has(id) || usedNewIds.has(id)) {
+    while (isTaken(id) || usedNewIds.has(id)) {
       slot++;
       id = slotImportedId(baseKey, slot);
     }
@@ -315,7 +330,7 @@ export function planActualUpsert(
       // duplicate if a later scrape reports it unmatched (clearOnFibiSettlement:
       // once posted it stays posted; the enrichment window may just not re-drill
       // it). Idempotent. (Relies on a stable settledImportedId for the charge.)
-      if (byImportedId.has(tx.settledImportedId)) continue;
+      if (isTaken(tx.settledImportedId)) continue;
       const twin = findTwin(tx.baseKey, matchDate);
       if (twin) {
         consumed.add(twin.id);

@@ -165,6 +165,112 @@ describe("signature-key drift tolerance (non-card pending)", () => {
   });
 });
 
+describe("account-wide imported_id collision (takenImportedIds)", () => {
+  // Production bug: October's rent (-₪3850, 10-04) shares the date-independent
+  // `sig_` key with September's rent (09-03). The Sep row sat outside the scrape
+  // window, so slot 0 looked free; the add was minted with Sep's imported_id and
+  // Actual (which matches imported_id account-wide) silently ignored it.
+  const RENT = computeStableKey({
+    originalAmount: -3850,
+    originalCurrency: "ILS",
+    account: "900100",
+  });
+  const rent = (over: Partial<IncomingTx> = {}): IncomingTx => ({
+    baseKey: RENT,
+    settledImportedId: "settled-rent-oct",
+    isPending: true,
+    cleared: true,
+    amount: -385000,
+    date: "2026-10-04",
+    matchDate: "2026-10-04",
+    payeeName: "העברת שכר דירה",
+    notes: "",
+    ...over,
+  });
+
+  it("(a) a same-amount row a month later skips the out-of-window holder of slot 0", () => {
+    // The Sep row is NOT in the windowed `existing`, only in the taken set.
+    const plan = planActualUpsert([rent()], [], {
+      takenImportedIds: new Set([RENT, "unrelated-id"]),
+    });
+    expect(plan.updates).toHaveLength(0);
+    expect(plan.adds).toHaveLength(1);
+    expect(plan.adds[0].imported_id).toBe(`${RENT}#1`);
+    expect(plan.adds[0]).toMatchObject({ amount: -385000, cleared: true });
+  });
+
+  it("(b) slots 0 and #1 both taken account-wide -> #2", () => {
+    const plan = planActualUpsert([rent({ date: "2026-11-03" })], [], {
+      takenImportedIds: new Set([RENT, `${RENT}#1`]),
+    });
+    expect(plan.adds).toHaveLength(1);
+    expect(plan.adds[0].imported_id).toBe(`${RENT}#2`);
+  });
+
+  it("(c) a within-window pending -> settled collapse still collapses", () => {
+    const existing: ExistingActualTx[] = [
+      {
+        id: "oct",
+        imported_id: `${RENT}#1`,
+        amount: -385000,
+        cleared: false,
+        notes: null,
+        date: "2026-10-04",
+      },
+    ];
+    const plan = planActualUpsert(
+      [
+        rent({
+          isPending: false,
+          cleared: undefined,
+          date: "2026-10-05",
+          matchDate: "2026-10-05",
+        }),
+      ],
+      existing,
+      { takenImportedIds: new Set([RENT, `${RENT}#1`]) },
+    );
+    expect(plan.adds).toHaveLength(0);
+    expect(plan.updates).toHaveLength(1);
+    expect(plan.updates[0].id).toBe("oct");
+    expect(plan.updates[0].fields).toMatchObject({
+      cleared: true,
+      imported_id: "settled-rent-oct",
+    });
+  });
+
+  it("is idempotent: the next run updates/no-ops the #1 row instead of adding again", () => {
+    const existing: ExistingActualTx[] = [
+      {
+        id: "oct",
+        imported_id: `${RENT}#1`,
+        amount: -385000,
+        cleared: true,
+        notes: null,
+        date: "2026-10-04",
+      },
+    ];
+    const plan = planActualUpsert([rent()], existing, {
+      takenImportedIds: new Set([RENT, `${RENT}#1`]),
+    });
+    expect(plan.adds).toHaveLength(0);
+    expect(plan.updates).toHaveLength(0);
+  });
+
+  it("does not re-add a pending row whose settled id is already posted outside the window", () => {
+    const plan = planActualUpsert([rent()], [], {
+      takenImportedIds: new Set(["settled-rent-oct"]),
+    });
+    expect(plan.adds).toHaveLength(0);
+    expect(plan.updates).toHaveLength(0);
+  });
+
+  it("without the option, allocation is windowed-only (unchanged default)", () => {
+    const plan = planActualUpsert([rent()], []);
+    expect(plan.adds[0].imported_id).toBe(RENT);
+  });
+});
+
 const BASE = "pend:123";
 const SETTLED_ID = "settled-abc";
 

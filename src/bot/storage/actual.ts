@@ -839,7 +839,21 @@ export class ActualBudgetStorage implements TransactionStorage {
         imported_payee: e.imported_payee ?? null, // for placeholder refresh
       }));
 
+      // Actual matches imported_id across the whole account, not just the window
+      // above: a date-independent `sig_` key recurring a month later (e.g. rent)
+      // must not be minted onto an id an older, out-of-window row already holds.
+      const allRows = await actualApi.getTransactions(
+        actualAccountId,
+        "2000-01-01",
+        "2099-12-31",
+      );
+      const takenImportedIds = new Set<string>();
+      for (const e of allRows) {
+        if (e.imported_id) takenImportedIds.add(e.imported_id);
+      }
+
       const plan = planActualUpsert(incoming, existing, {
+        takenImportedIds,
         updateDateOnSettle: Boolean(
           this.config.storage.actual?.clearOnChargeDate ||
           this.config.storage.actual?.clearOnFibiSettlement,
