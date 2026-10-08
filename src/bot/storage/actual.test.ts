@@ -1011,6 +1011,171 @@ describe("ActualBudgetStorage clearOnFibiSettlement", () => {
   });
 });
 
+describe("ActualBudgetStorage clearOnFibiSettlement + anchorFxToFibi (FX held => cleared)", () => {
+  beforeEach(() => resetStore());
+
+  const DAY = 86_400_000;
+  const isoOffset = (days: number) =>
+    new Date(Date.now() + days * DAY).toISOString();
+  const PURCHASE = isoOffset(-2);
+  const CHARGE = isoOffset(-1);
+
+  const cfg = {
+    clearOnFibiSettlement: true,
+    anchorFxToFibi: true,
+    excludeDescriptions: ["אושר-ישרא"], // live config: FIBI auths are source-only
+  };
+
+  // FIBI's FX auth hold ("דירקט מטח אושר-ישרא"): ILS only, FIBI's re-quote.
+  const fibiFxHold = (over: Partial<TransactionRow> = {}) =>
+    row({
+      account: "900100",
+      companyId: "beinleumi" as TransactionRow["companyId"],
+      description: "דירקט מטח אושר-ישרא",
+      originalCurrency: "ILS",
+      originalAmount: -92.07,
+      chargedAmount: -92.07,
+      status: TransactionStatuses.Pending,
+      date: PURCHASE,
+      uniqueId: "fibi-fx-hold",
+      ...over,
+    });
+  // Isracard FX charge: USD 29.00, Isracard's ILS ₪90.04.
+  const fx = (over: Partial<TransactionRow> = {}) =>
+    row({
+      account: "0041",
+      description: "ANYMAILFINDER COM",
+      originalAmount: -29,
+      originalCurrency: "USD",
+      chargedAmount: -90.04,
+      status: TransactionStatuses.Completed,
+      identifier: "V-AMF",
+      date: PURCHASE,
+      processedDate: isoOffset(20), // Isracard's statement placeholder
+      uniqueId: "amf-settled",
+      ...over,
+    });
+
+  it("(held) a COMPLETED FX charge FIBI is holding is CLEARED at FIBI's hold amount, on the purchase date", async () => {
+    await save([fibiFxHold(), fx()], cfg);
+    const rows = storeOf();
+    expect(rows).toHaveLength(1); // FIBI auth excluded
+    expect(rows[0].cleared).toBe(true); // in FIBI's balance as a hold -> cleared
+    expect(rows[0].amount).toBe(-9207); // FIBI's hold amount, not Isracard's
+    expect(rows[0].date).toBe(toJerusalemDate(PURCHASE));
+    // Collapsible identity: the base (FX-stable) key, not the voucher id.
+    expect(rows[0].imported_id.startsWith("pend:sig_")).toBe(true);
+  });
+
+  it("(held) a PENDING Isracard FX charge FIBI is holding is CLEARED too", async () => {
+    await save(
+      [
+        fibiFxHold(),
+        fx({
+          status: TransactionStatuses.Pending,
+          identifier: undefined,
+          uniqueId: "amf-p",
+        }),
+      ],
+      cfg,
+    );
+    const rows = storeOf();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].cleared).toBe(true);
+    expect(rows[0].amount).toBe(-9207);
+    expect(rows[0].imported_id.startsWith("pend:sig_")).toBe(true);
+  });
+
+  it("(unheld) an FX charge FIBI is NOT holding stays UNCLEARED", async () => {
+    await save(
+      [
+        fx({
+          status: TransactionStatuses.Pending,
+          identifier: undefined,
+          uniqueId: "amf-p",
+        }),
+      ],
+      cfg,
+    );
+    const rows = storeOf();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].cleared).toBe(false); // Isracard-only approval: not on FIBI
+    expect(rows[0].amount).toBe(-9004);
+  });
+
+  it("(migrate) an existing UNCLEARED held row is upgraded to cleared in place — no new row", async () => {
+    // Imported by the old code (clearOnFibiSettlement off => kept uncleared).
+    await save([fibiFxHold(), fx()], {
+      anchorFxToFibi: true,
+      excludeDescriptions: ["אושר-ישרא"],
+    });
+    let rows = storeOf();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].cleared).toBe(false);
+    rows[0].category = "cat-software";
+    const id = rows[0].id;
+
+    await save([fibiFxHold(), fx()], cfg);
+    rows = storeOf();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].id).toBe(id);
+    expect(rows[0].cleared).toBe(true);
+    expect(rows[0].amount).toBe(-9207);
+    expect(rows[0].category).toBe("cat-software");
+    const calls = (actualApi.updateTransaction as any).mock.calls;
+    expect(calls[calls.length - 1][1]).toEqual({ cleared: true }); // only cleared
+  });
+
+  it("(settle) FIBI posts it: the cleared held row is finalized in place (amount, id, charge date) — one row", async () => {
+    await save([fibiFxHold(), fx()], cfg);
+    let rows = storeOf();
+    rows[0].category = "cat-software";
+    const id = rows[0].id;
+
+    // Next run: FIBI auth gone, settlement drill-down matched it (bankSettled).
+    await save(
+      [fx({ bankSettled: true, processedDate: CHARGE, uniqueId: "amf-s2" })],
+      cfg,
+    );
+    rows = storeOf();
+    expect(rows).toHaveLength(1); // never a second row
+    expect(rows[0].id).toBe(id);
+    expect(rows[0].cleared).toBe(true);
+    expect(rows[0].amount).toBe(-9004); // the true settled amount
+    expect(rows[0].date).toBe(toJerusalemDate(CHARGE)); // real FIBI charge date
+    expect(rows[0].imported_id.startsWith("pend:")).toBe(false); // finalized
+    expect(rows[0].category).toBe("cat-software");
+
+    // Idempotent afterwards.
+    const before = JSON.stringify(storeOf());
+    await save(
+      [fx({ bankSettled: true, processedDate: CHARGE, uniqueId: "amf-s2" })],
+      cfg,
+    );
+    expect(JSON.stringify(storeOf())).toBe(before);
+  });
+
+  it("(no downgrade) hold released before the settlement is matched: stays cleared, amount follows Isracard", async () => {
+    await save([fibiFxHold(), fx()], cfg);
+    await save([fx()], cfg); // no hold, not bankSettled, recent 0041
+    const rows = storeOf();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].cleared).toBe(true); // cleared never downgrades
+    expect(rows[0].amount).toBe(-9004);
+  });
+
+  it("(flag off) without clearOnFibiSettlement the held FX charge stays uncleared (unchanged)", async () => {
+    await save([fibiFxHold(), fx()], {
+      anchorFxToFibi: true,
+      excludeDescriptions: ["אושר-ישרא"],
+    });
+    const rows = storeOf();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].cleared).toBe(false);
+    expect(rows[0].amount).toBe(-9207);
+  });
+});
+
 describe("ActualBudgetStorage FIBI-direct non-card credit dedup (pending->settled)", () => {
   beforeEach(() => resetStore());
 

@@ -65,8 +65,8 @@ export class ActualBudgetStorage implements TransactionStorage {
   // unified `clearOnFibiSettlement` rule a charge that appears on FIBI — as a
   // settlement OR a hold — is CLEARED. Empty unless `clearOnFibiSettlement` is on.
   // Keyed by identity so no other storage is affected. This is the domestic analog
-  // of `fxOverrides`, but it CLEARS the charge (domestic amount is final) rather
-  // than keeping it pending the way the FX hold path does (FX amount still moves).
+  // of `fxOverrides`; both kinds of FIBI-held charge are CLEARED under
+  // `clearOnFibiSettlement` (the FX one additionally carries FIBI's hold amount).
   private fibiDomesticHolds = new Set<TransactionRow>();
   // payee name -> id cache for the placeholder-payee refresh (lazy-loaded).
   private payeeIdByName = new Map<string, string>();
@@ -482,8 +482,8 @@ export class ActualBudgetStorage implements TransactionStorage {
     // that charge appears on FIBI, so it must be matchable (and thereby clearable)
     // even while still pending. Completed-only was the reported bug: three 0041
     // 09-18 charges stayed uncleared despite live FIBI holds. FX charges are
-    // excluded — their hold handling is the separate `fxOverrides` path (kept
-    // pending). A FIBI domestic auth row is the hold SIGNAL, never a charge, so it
+    // excluded — their hold handling is the separate `fxOverrides` path (cleared
+    // at FIBI's hold amount, see `fxClearedWhileHeld`). A FIBI domestic auth row is the hold SIGNAL, never a charge, so it
     // is excluded here or it would consume its own hold.
     const eligible = txns.filter(
       (tx) =>
@@ -534,9 +534,12 @@ export class ActualBudgetStorage implements TransactionStorage {
    * collapse key is unaffected.
    *
    * The principle: match FIBI whenever it is still HOLDING the charge as an auth
-   * — a matched charge stays uncleared at FIBI's hold amount (see toIncoming's
-   * `fibiHolding`), and only clears at the true settled amount once FIBI posts it
-   * (its auth is gone -> no match). A PENDING Isracard charge is always eligible;
+   * — a matched charge carries FIBI's hold amount (see toIncoming's
+   * `fibiHolding`). Under `clearOnFibiSettlement` it is also CLEARED (FIBI already
+   * counts the hold in its balance) on a collapsible base-key identity; otherwise
+   * it stays uncleared. Once FIBI posts it (its auth is gone -> no match) the
+   * settled row merges onto it at the true settled amount. A PENDING Isracard
+   * charge is always eligible;
    * a COMPLETED one only when `upsert` is on (the collapse that later flips it to
    * settled lives on the upsert path — never keep a completed charge pending on
    * the non-upsert path, where it could not later settle).
@@ -587,7 +590,9 @@ export class ActualBudgetStorage implements TransactionStorage {
       // hold/posted state we acted on.
       const ils = (m: number) => (Math.abs(m) / 100).toFixed(2);
       const state = anchored
-        ? "anchored (fibi still holding, kept pending)"
+        ? this.config.storage.actual?.clearOnFibiSettlement
+          ? "anchored (fibi still holding, cleared at hold amount)"
+          : "anchored (fibi still holding, kept pending)"
         : tx.status === TransactionStatuses.Pending
           ? "unanchored (kept isracard pending)"
           : "settled (fibi posted)";
@@ -696,10 +701,11 @@ export class ActualBudgetStorage implements TransactionStorage {
       cardChargeDate !== undefined && cardChargeDate > today;
 
     // FIBI is still HOLDING this FX charge as an auth (a FIBI מטח auth matched in
-    // computeFxAnchors, so an override exists). Keep it uncleared at FIBI's hold
-    // amount until FIBI posts it (auth gone -> no match next run -> it settles and
-    // the kept-pending row collapses onto it via the pend:sig_ key). Same handling
-    // as a future-dated charge; the trigger is "FIBI still holds it".
+    // computeFxAnchors, so an override exists). It is routed through the pending
+    // (base-key `pend:sig_`) path at FIBI's hold amount, dated on the purchase
+    // date, so that once FIBI posts it (auth gone -> no match next run) the settled
+    // row collapses onto this same row with the true settled amount. Whether it is
+    // CLEARED meanwhile depends on the rule: see `fxClearedWhileHeld` below.
     const fibiHolding = this.fxOverrides.has(tx);
 
     // Owner's clearing rule (under clearOnFibiSettlement): anything that shows up
@@ -731,7 +737,7 @@ export class ActualBudgetStorage implements TransactionStorage {
     // their Actual identity to that key by routing them through the planner's
     // base-key (pending) path — cleared, but collapsible pending<->settled — via
     // the decoupled `cleared` flag. Card charges keep their own lifecycle; FX
-    // Isracard rows already anchor to the base key through their kept-pending
+    // Isracard rows already anchor to the base key through their pending-path
     // twin, so both are untouched. General rule, not a merchant name-match.
     const anchorToStableKey =
       clearOnFibiSettlement && !isCardChargeRow && !effectivePending;
@@ -746,14 +752,28 @@ export class ActualBudgetStorage implements TransactionStorage {
     // correctly stays uncleared until its monthly statement.
     const cardClearedWhilePending =
       clearOnFibiSettlement && isCardChargeRow && isPending && heldByFibi;
+
+    // An FX card charge FIBI is auth-HOLDING ("דירקט מטח אושר-ישרא", matched in
+    // computeFxAnchors): FIBI already counts the hold in its current balance, so
+    // under the owner's rule (uncleared <=> not yet in FIBI's balance) it is
+    // CLEARED — at FIBI's hold amount (the anchor override), on the purchase date.
+    // Its FX amount still moves at settlement, so it keeps the COLLAPSIBLE base-key
+    // identity (pend:sig_ over originalAmount+currency+account): the later settled
+    // row (auth gone, bankSettled / settled path) finalizes this same row in place
+    // with the settled amount, imported_id upgrade and charge date — never a second
+    // row. Same mechanism as `cardClearedWhilePending`; cleared only ever upgrades.
+    // An FX charge FIBI is NOT holding (Isracard-only approval) has no override and
+    // stays uncleared. Without clearOnFibiSettlement the old kept-pending (uncleared
+    // at the hold amount) behavior is unchanged.
+    const fxClearedWhileHeld = clearOnFibiSettlement && fibiHolding;
     const routeThroughBaseKeyCleared =
-      anchorToStableKey || cardClearedWhilePending;
+      anchorToStableKey || cardClearedWhilePending || fxClearedWhileHeld;
 
     // The Actual ROW date. A settled domestic card charge that has actually been
     // charged (charge date <= today) is dated on that real bank charge date so
     // cleared rows reconstruct FIBI's running balance; everything else (pending,
-    // a not-yet-charged future card charge, or a still-FIBI-held FX charge) stays
-    // on the purchase date.
+    // a not-yet-charged future card charge, or a still-FIBI-held FX charge — even
+    // when cleared as held) stays on the purchase date.
     const rowDate =
       cardChargeDate !== undefined && !chargeInFuture && !fibiHolding
         ? cardChargeDate
@@ -770,9 +790,10 @@ export class ActualBudgetStorage implements TransactionStorage {
     return {
       baseKey,
       settledImportedId: this.settledImportedId(tx),
-      // Route the FIBI-direct non-card row (anchorToStableKey) OR a FIBI-held
-      // pending card charge (cardClearedWhilePending) through the base-key path so
-      // its pending and settled views collapse onto ONE row, but keep it cleared.
+      // Route the FIBI-direct non-card row (anchorToStableKey), a FIBI-held
+      // pending card charge (cardClearedWhilePending) or a FIBI-held FX charge
+      // (fxClearedWhileHeld) through the base-key path so its pending and settled
+      // views collapse onto ONE row, but keep it cleared.
       isPending: routeThroughBaseKeyCleared ? true : effectivePending,
       cleared: routeThroughBaseKeyCleared,
       amount,
