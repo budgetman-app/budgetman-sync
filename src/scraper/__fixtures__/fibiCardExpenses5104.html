@@ -1,0 +1,61 @@
+<!-- SANITIZED fixture mirroring the LIVE FIBI SUGBAKA=211 drill-down structure
+     for a MONTHLY-CREDIT card statement (card 5104), captured 2026-10-08.
+     Merchant names and amounts are FAKE; the structure mirrors the real
+     response: the charge date appears ONLY in the section header ("חיוב בתאריך
+     DD/MM/YYYY"), the header row is nested inside a cell of an outer row, and the
+     data rows have NO charge-date column:
+       תאריך עסקה | שם העסק | סכום עסקה | סכום חיוב | פירוט
+     followed by a colspan'd סה"כ total row. -->
+<html dir="rtl">
+  <body>
+    <table class="MatafHeader">
+      <tr>
+        <td>הבנק הבינלאומי</td>
+        <td>פירוט עסקאות כרטיס</td>
+      </tr>
+    </table>
+    <table class="dataTable">
+      <tr>
+        <td colspan="5">עסקאות בשקלים, חיוב בתאריך 02/10/2026</td>
+      </tr>
+      <tr>
+        <td colspan="5">
+          <table class="headerTable">
+            <tr>
+              <th class="first">תאריך עסקה</th>
+              <th>שם העסק</th>
+              <th>סכום עסקה</th>
+              <th>סכום חיוב</th>
+              <th>פירוט</th>
+            </tr>
+          </table>
+        </td>
+      </tr>
+      <tr>
+        <td class="first">02/09/2026</td>
+        <td>קופת הדוגמה- חיוב</td>
+        <td>1.25</td>
+        <td>1.25</td>
+        <td></td>
+      </tr>
+      <tr>
+        <td class="first">10/09/2026</td>
+        <td>סלולר לדוגמה בע&quot;מ</td>
+        <td>12.50</td>
+        <td>12.50</td>
+        <td></td>
+      </tr>
+      <tr>
+        <td class="first">25/09/2026</td>
+        <td>תקשורת הבדיקה בע</td>
+        <td>1,049.90</td>
+        <td>1,049.90</td>
+        <td></td>
+      </tr>
+      <tr>
+        <td class="first td_bordless" colspan="3">סה&quot;כ</td>
+        <td class="td_bordless" colspan="2">1,063.65ש&quot;ח</td>
+      </tr>
+    </table>
+  </body>
+</html>

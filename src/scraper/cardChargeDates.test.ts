@@ -9,7 +9,12 @@ import {
   settlementRefFromDebit,
   isIsracardSettlementDebit,
 } from "./cardChargeDates.js";
-import type { FibiCardExpense } from "./fibiCardExpenses.js";
+import {
+  parseFibiCardExpenses,
+  type FibiCardExpense,
+} from "./fibiCardExpenses.js";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   TransactionStatuses,
   TransactionTypes,
@@ -610,5 +615,61 @@ describe("matchFxResidualsToGranular", () => {
     expect(res.updated).toBe(1);
     expect(res.report[0]).toContain("2026-08-05"); // Jerusalem day, not 08-04 UTC
     expect(up.processedDate).toBe("2026-08-04T21:00:00.000Z"); // raw ISO; TZ-converted downstream
+  });
+});
+
+describe("5104 monthly statement end-to-end (parse -> match -> FX residual)", () => {
+  const FIXTURE_5104 = readFileSync(
+    join(__dirname, "__fixtures__", "fibiCardExpenses5104.html"),
+    "utf-8",
+  );
+  const bankSettled = (t: Transaction) =>
+    (t as Transaction & { bankSettled?: boolean }).bankSettled === true;
+  // Isracard stamps at Israel midnight (21:00Z the previous UTC day).
+  const g5104 = (date: string, description: string, amount: number) =>
+    granular({
+      date,
+      processedDate: "2026-11-01T21:00:00.000Z", // Isracard's statement placeholder
+      description,
+      originalAmount: -amount,
+      chargedAmount: -amount,
+    });
+
+  it("stamps every itemised 5104 row with the statement date; FX residual is 0", () => {
+    const rows = [
+      g5104("2026-09-01T21:00:00.000Z", "קופת הדוגמה- חיוב", 1.25),
+      g5104("2026-09-09T21:00:00.000Z", 'סלולר לדוגמה בע"מ', 12.5),
+      g5104("2026-09-24T21:00:00.000Z", "תקשורת הבדיקה בע", 1049.9),
+    ];
+    // A decoy FX charge whose ILS equals the WHOLE statement total: with the old
+    // empty parse the full total was an "FX residual" and could be pinned on it.
+    const decoy = granular({
+      description: "SOME FX SHOP",
+      originalCurrency: "USD",
+      originalAmount: -300,
+      chargedAmount: -1063.65,
+      date: "2026-09-27T21:00:00.000Z",
+    });
+    const expenses = parseFibiCardExpenses(FIXTURE_5104, "02.10.2026");
+    const res = matchChargeDatesToGranular([...rows, decoy], expenses);
+    expect(res.updated).toBe(3);
+    expect(res.unmatched).toEqual([]);
+    for (const r of rows) {
+      expect(bankSettled(r)).toBe(true);
+      expect(r.processedDate).toBe("2026-10-02T00:00:00.000Z");
+    }
+
+    const fx = matchFxResidualsToGranular(
+      [...rows, decoy],
+      [
+        {
+          chargeDateIso: "2026-10-01T21:00:00.000Z",
+          totalMinor: 106365,
+          expenses,
+        },
+      ],
+    );
+    expect(fx.updated).toBe(0); // residual 0 -> nothing attributed
+    expect(bankSettled(decoy)).toBe(false);
   });
 });

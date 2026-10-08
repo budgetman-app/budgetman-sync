@@ -14,6 +14,10 @@ const FIXTURE = readFileSync(
   join(__dirname, "__fixtures__", "fibiCardExpenses.html"),
   "utf-8",
 );
+const FIXTURE_5104 = readFileSync(
+  join(__dirname, "__fixtures__", "fibiCardExpenses5104.html"),
+  "utf-8",
+);
 
 describe("buildFibiCardExpensesUrl", () => {
   it("builds the SUGBAKA=211 drill-down URL for a settlement debit", () => {
@@ -67,6 +71,111 @@ describe("parseFibiCardExpenses", () => {
     const rows = parseFibiCardExpenses(noHeader);
     expect(rows).toHaveLength(1);
     expect(rows[0].merchant).toBe("מסעדה");
+  });
+});
+
+describe("parseFibiCardExpenses — monthly-credit (5104) layout", () => {
+  it("parses the no-charge-date layout, charge date from the section header", () => {
+    const rows = parseFibiCardExpenses(FIXTURE_5104, "02.10.2026");
+    expect(rows).toEqual([
+      {
+        purchaseDate: "02/09/2026",
+        chargeDate: "02/10/2026",
+        merchant: "קופת הדוגמה- חיוב",
+        dealAmount: 1.25,
+        chargeAmount: 1.25,
+      },
+      {
+        purchaseDate: "10/09/2026",
+        chargeDate: "02/10/2026",
+        merchant: 'סלולר לדוגמה בע"מ',
+        dealAmount: 12.5,
+        chargeAmount: 12.5,
+      },
+      {
+        purchaseDate: "25/09/2026",
+        chargeDate: "02/10/2026",
+        merchant: "תקשורת הבדיקה בע",
+        dealAmount: 1049.9,
+        chargeAmount: 1049.9,
+      },
+    ]);
+  });
+
+  it("takes the section header date over the request's charge date", () => {
+    const rows = parseFibiCardExpenses(FIXTURE_5104, "01.01.2030");
+    expect(rows.map((r) => r.chargeDate)).toEqual([
+      "02/10/2026",
+      "02/10/2026",
+      "02/10/2026",
+    ]);
+  });
+
+  it('sums to the statement total (the סה"כ row is not an expense)', () => {
+    const rows = parseFibiCardExpenses(FIXTURE_5104);
+    const totalMinor = rows.reduce(
+      (s, r) => s + Math.round(r.chargeAmount * 100),
+      0,
+    );
+    expect(totalMinor).toBe(106365);
+  });
+
+  it("falls back to the request's charge date when no section header date", () => {
+    const html = `<table>
+      <tr><th>תאריך עסקה</th><th>שם העסק</th><th>סכום עסקה</th><th>סכום חיוב</th><th>פירוט</th></tr>
+      <tr><td>05/09/2026</td><td>חנות לדוגמה</td><td>7.00</td><td>7.00</td><td></td></tr>
+    </table>`;
+    const rows = parseFibiCardExpenses(html, "02.10.2026");
+    expect(rows).toEqual([
+      {
+        purchaseDate: "05/09/2026",
+        chargeDate: "02.10.2026",
+        merchant: "חנות לדוגמה",
+        dealAmount: 7,
+        chargeAmount: 7,
+      },
+    ]);
+  });
+
+  it("skips no-charge-date rows when neither a section date nor a fallback exists", () => {
+    const html = `<table>
+      <tr><th>תאריך עסקה</th><th>שם העסק</th><th>סכום עסקה</th><th>סכום חיוב</th><th>פירוט</th></tr>
+      <tr><td>05/09/2026</td><td>חנות לדוגמה</td><td>7.00</td><td>7.00</td><td></td></tr>
+    </table>`;
+    expect(parseFibiCardExpenses(html)).toEqual([]);
+  });
+
+  it("still parses the live 0041 layout (section title + td.last) unchanged", () => {
+    const html = `<table>
+      <tr><td>עסקאות בשקלים שלא במועד החיוב הקבוע</td></tr>
+      <tr><th class="first">תאריך עסקה</th><th>תאריך חיוב</th><th>שם העסק</th><th>סכום עסקה</th><th>סכום חיוב</th><th>פירוט</th></tr>
+      <tr><td class="first">28/09/2026</td><td>30/09/2026</td><td>מאפייה לדוגמה</td><td>44.80</td><td>44.80</td><td class="last"></td></tr>
+      <tr><td class="first">28/09/2026</td><td>30/09/2026</td><td>מכולת לדוגמה</td><td>47.28</td><td>47.28</td><td class="last"></td></tr>
+      <tr><td class="first td_bordless" colspan="2">סה"כ</td><td></td><td>92.08</td><td>92.08</td></tr>
+    </table>`;
+    const rows = parseFibiCardExpenses(html, "30.09.2026");
+    expect(rows).toEqual([
+      {
+        purchaseDate: "28/09/2026",
+        chargeDate: "30/09/2026",
+        merchant: "מאפייה לדוגמה",
+        dealAmount: 44.8,
+        chargeAmount: 44.8,
+      },
+      {
+        purchaseDate: "28/09/2026",
+        chargeDate: "30/09/2026",
+        merchant: "מכולת לדוגמה",
+        dealAmount: 47.28,
+        chargeAmount: 47.28,
+      },
+    ]);
+  });
+
+  it("the 0041 fixture parses identically with or without a fallback date", () => {
+    expect(parseFibiCardExpenses(FIXTURE, "31.07.2026")).toEqual(
+      parseFibiCardExpenses(FIXTURE),
+    );
   });
 });
 

@@ -38,7 +38,8 @@ export interface FibiSettlementRef {
 export interface FibiCardExpense {
   /** `תאריך עסקה` — purchase date, dd.mm.yyyy as shown. */
   purchaseDate: string;
-  /** `תאריך חיוב` — real bank charge date, dd.mm.yyyy as shown. */
+  /** `תאריך חיוב` — real bank charge date, dd.mm.yyyy as shown. For a monthly
+   * statement (5104) with no per-row column, the section header's date. */
   chargeDate: string;
   /** `שם העסק` — merchant name. */
   merchant: string;
@@ -87,6 +88,27 @@ const HEADER_PURCHASE = "תאריך עסקה";
 const HEADER_CHARGE = "תאריך חיוב";
 const HEADER_MERCHANT = "שם העסק";
 
+// A monthly-credit statement (card 5104) carries its charge date ONLY in the
+// section header above the table ("עסקאות בשקלים, חיוב בתאריך 02/10/2026"), not
+// as a per-row column.
+const SECTION_CHARGE_RE = /חיוב\s+בתאריך\s+(\d{2}[./]\d{2}[./]\d{2,4})/;
+
+/**
+ * The two drill-down table layouts, told apart by the header row's labels:
+ * - `withChargeDate` (direct-debit card 0041): purchase | charge date | merchant |
+ *   deal | charge | (detail).
+ * - `noChargeDate` (monthly-credit card 5104): purchase | merchant | deal | charge
+ *   | (detail); the charge date comes from the section header.
+ */
+type Layout = "withChargeDate" | "noChargeDate";
+
+/** The layout a header row announces, or null when the row is not a header. */
+function headerLayout(rowText: string): Layout | null {
+  if (!rowText.includes(HEADER_PURCHASE) || !rowText.includes(HEADER_MERCHANT))
+    return null;
+  return rowText.includes(HEADER_CHARGE) ? "withChargeDate" : "noChargeDate";
+}
+
 function parseAmount(raw: string): number {
   return Number(raw.replace(/,/g, ""));
 }
@@ -95,67 +117,118 @@ function cellsOf(rowHtml: string): string[] {
   return (rowHtml.match(/<t[dh][\s\S]*?<\/t[dh]>/gi) ?? []).map(stripTags);
 }
 
+/** One data row in the `withChargeDate` (0041) layout, or null if not a data row. */
+function parseWithChargeDateRow(cells: string[]): FibiCardExpense | null {
+  if (cells.length < 5) return null;
+
+  // Columns (validated): purchase date | charge date | merchant |
+  // deal amount | charge amount | (detail).
+  const [purchaseCell, chargeCell, merchantCell, dealCell, chargeAmtCell] =
+    cells;
+
+  const purchaseDate = DATE_RE.exec(purchaseCell)?.[0];
+  const chargeDate = DATE_RE.exec(chargeCell)?.[0];
+  const dealMatch = AMOUNT_RE.exec(dealCell)?.[0];
+  const chargeMatch = AMOUNT_RE.exec(chargeAmtCell)?.[0];
+  const merchant = merchantCell.trim();
+
+  if (!purchaseDate || !chargeDate || !merchant || !chargeMatch) return null;
+  // A merchant column that is itself a date/amount means we mis-aligned on a
+  // chrome row — skip.
+  if (DATE_RE.test(merchant)) return null;
+
+  return {
+    purchaseDate,
+    chargeDate,
+    merchant,
+    dealAmount: dealMatch ? parseAmount(dealMatch) : parseAmount(chargeMatch),
+    chargeAmount: parseAmount(chargeMatch),
+  };
+}
+
+/** One data row in the `noChargeDate` (5104) layout; `chargeDate` comes from the
+ * section header (or the request). Null if not a data row. */
+function parseNoChargeDateRow(
+  cells: string[],
+  chargeDate: string | undefined,
+): FibiCardExpense | null {
+  if (cells.length < 4 || !chargeDate) return null;
+
+  // Columns (live 2026-10-08): purchase date | merchant | deal amount |
+  // charge amount | (detail).
+  const [purchaseCell, merchantCell, dealCell, chargeAmtCell] = cells;
+
+  const purchaseDate = DATE_RE.exec(purchaseCell)?.[0];
+  const dealMatch = AMOUNT_RE.exec(dealCell)?.[0];
+  const chargeMatch = AMOUNT_RE.exec(chargeAmtCell)?.[0];
+  const merchant = merchantCell.trim();
+
+  if (!purchaseDate || !merchant || !chargeMatch) return null;
+  // A date in the merchant column means this is not a 4-column data row (e.g.
+  // a 0041-shaped row) — skip rather than mis-align.
+  if (DATE_RE.test(merchant)) return null;
+
+  return {
+    purchaseDate,
+    chargeDate,
+    merchant,
+    dealAmount: dealMatch ? parseAmount(dealMatch) : parseAmount(chargeMatch),
+    chargeAmount: parseAmount(chargeMatch),
+  };
+}
+
 /**
  * Parse the FIBI SUGBAKA=211 drill-down HTML into itemised expenses.
  *
- * Validated live (2026-08-02, docs/card-lifecycle-design.md). The data table has
- * this exact header + column order:
- *   תאריך עסקה | תאריך חיוב | שם העסק | סכום עסקה | סכום חיוב | פירוט
- * Data rows: purchaseDate(DD/MM/YYYY) | chargeDate(DD/MM/YYYY) | merchant |
- *            dealAmount | chargeAmount | (empty detail cell).
+ * Two validated layouts, detected from the table's header row (see `Layout`):
+ * - Direct-debit card 0041 (validated 2026-08-02, docs/card-lifecycle-design.md):
+ *     תאריך עסקה | תאריך חיוב | שם העסק | סכום עסקה | סכום חיוב | פירוט
+ *   Data rows: purchaseDate(DD/MM/YYYY) | chargeDate(DD/MM/YYYY) | merchant |
+ *              dealAmount | chargeAmount | (empty detail cell).
+ * - Monthly-credit card 5104 (validated 2026-10-08): NO charge-date column —
+ *     תאריך עסקה | שם העסק | סכום עסקה | סכום חיוב | פירוט
+ *   under a section header "עסקאות בשקלים, חיוב בתאריך DD/MM/YYYY" that carries
+ *   the statement's charge date. `fallbackChargeDate` (the request's
+ *   `I-TR-CHIYUV`) is used when no section header date was seen.
  * A settlement with N purchases yields N data rows.
  *
  * The table is embedded among page-chrome rows, so we anchor on the Hebrew
- * header labels: parse only rows AFTER the header row, and only those with the
- * expected shape (two dates + merchant + a charge amount). Chrome rows lack that
- * shape and are ignored.
+ * header labels: parse only rows AFTER a header row, in the layout that header
+ * announces, and only those with the expected shape. Chrome rows (section
+ * titles, the סה"כ total) lack that shape and are ignored. With no header at all
+ * we fall back to shape-based scanning in the 0041 layout (strict shape check).
  */
-export function parseFibiCardExpenses(html: string): FibiCardExpense[] {
+export function parseFibiCardExpenses(
+  html: string,
+  fallbackChargeDate?: string,
+): FibiCardExpense[] {
   const expenses: FibiCardExpense[] = [];
   const rowMatches = html.match(/<tr[\s\S]*?<\/tr>/gi) ?? [];
 
-  // Anchor: find the header row carrying the validated labels.
-  const headerIdx = rowMatches.findIndex((r) => {
-    const text = stripTags(r);
-    return (
-      text.includes(HEADER_PURCHASE) &&
-      text.includes(HEADER_CHARGE) &&
-      text.includes(HEADER_MERCHANT)
-    );
-  });
+  // If no header is present, scan every row in the 0041 layout (still safe — the
+  // shape check is strict); otherwise start parsing at the first header.
+  const anyHeader = rowMatches.some((r) => headerLayout(stripTags(r)) !== null);
+  let layout: Layout | null = anyHeader ? null : "withChargeDate";
+  let sectionChargeDate = DATE_RE.exec(fallbackChargeDate ?? "")?.[0];
 
-  // If the header is present, parse only rows after it; otherwise fall back to
-  // shape-based scanning of every row (still safe — the shape check is strict).
-  const dataRows =
-    headerIdx === -1 ? rowMatches : rowMatches.slice(headerIdx + 1);
+  for (const rowHtml of rowMatches) {
+    const text = stripTags(rowHtml);
+    const section = SECTION_CHARGE_RE.exec(text);
+    if (section) sectionChargeDate = section[1];
 
-  for (const rowHtml of dataRows) {
+    const announced = headerLayout(text);
+    if (announced) {
+      layout = announced;
+      continue;
+    }
+    if (!layout) continue; // chrome before the first header
+
     const cells = cellsOf(rowHtml);
-    if (cells.length < 5) continue;
-
-    // Columns (validated): purchase date | charge date | merchant |
-    // deal amount | charge amount | (detail).
-    const [purchaseCell, chargeCell, merchantCell, dealCell, chargeAmtCell] =
-      cells;
-
-    const purchaseDate = DATE_RE.exec(purchaseCell)?.[0];
-    const chargeDate = DATE_RE.exec(chargeCell)?.[0];
-    const dealMatch = AMOUNT_RE.exec(dealCell)?.[0];
-    const chargeMatch = AMOUNT_RE.exec(chargeAmtCell)?.[0];
-    const merchant = merchantCell.trim();
-
-    if (!purchaseDate || !chargeDate || !merchant || !chargeMatch) continue;
-    // A merchant column that is itself a date/amount means we mis-aligned on a
-    // chrome row — skip.
-    if (DATE_RE.test(merchant)) continue;
-
-    expenses.push({
-      purchaseDate,
-      chargeDate,
-      merchant,
-      dealAmount: dealMatch ? parseAmount(dealMatch) : parseAmount(chargeMatch),
-      chargeAmount: parseAmount(chargeMatch),
-    });
+    const expense =
+      layout === "withChargeDate"
+        ? parseWithChargeDateRow(cells)
+        : parseNoChargeDateRow(cells, sectionChargeDate);
+    if (expense) expenses.push(expense);
   }
 
   return expenses;
@@ -236,7 +309,7 @@ export async function fetchFibiCardExpenses(
           timeout: 60_000,
         });
         const html = (await resp?.text()) ?? "";
-        expenses = parseFibiCardExpenses(html);
+        expenses = parseFibiCardExpenses(html, ref.chargeDate);
         logger(
           `parsed ${expenses.length} expense(s) for settlement ${ref.cardStatementRef} @ ${ref.chargeDate}`,
         );
