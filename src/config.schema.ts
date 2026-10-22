@@ -222,6 +222,14 @@ export const ScrapingOptionsSchema = z.object({
   // A genuine pending settles within days, so a conservative value (~14) never
   // touches real in-flight charges; a late settle just re-appears next scrape.
   dropStalePendingDays: z.number().min(0).max(90).default(0),
+  // (budgetman, opt-in, default false) After each run in which FIBI (beinleumi)
+  // actually returned data, write FIBI's live account balance (the `.main_balance`
+  // the scraper already reads) to `<fibiBalanceDir>/fibi-balance.json`
+  // (overwritten) and append it to `fibi-balance-history.jsonl` (last 100 runs),
+  // and log `fibi balance: <n>`. Lets a reconcile compare Actual's cleared balance
+  // to FIBI without a bank login. `fibiBalanceDir` defaults to `<cwd>/output`.
+  recordFibiBalance: z.boolean().default(false),
+  fibiBalanceDir: z.string().optional(),
   transactionHashType: z.enum(["", "moneyman"]).default(""),
   additionalTransactionInfo: z.boolean().default(false),
   includeRawTransaction: z.boolean().default(false),

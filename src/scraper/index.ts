@@ -20,6 +20,9 @@ import type { Transaction } from "israeli-bank-scrapers/lib/transactions.js";
 import { TransactionStatuses } from "israeli-bank-scrapers/lib/transactions.js";
 import { dropStalePendingCharges } from "./stalePending.js";
 import { toJerusalemDate } from "../bot/storage/dates.js";
+import { buildFibiBalanceRecords, writeFibiBalance } from "./fibiBalance.js";
+import path from "node:path";
+import { unsafeStdout } from "../utils/logger.js";
 
 const logger = createLogger("scraper");
 
@@ -107,6 +110,7 @@ export async function scrapeAccounts(
     Number(parallelScrapers),
   );
   await enrichCardChargeDates(results, contextByCompany);
+  await recordFibiBalance(results);
 
   const duration = (performance.now() - start) / 1000;
   logger(`scraping ended, total duration: ${duration.toFixed(1)}s`);
@@ -260,6 +264,37 @@ async function mergeIsracardPending(
     logger(`merged ${merged} Isracard pending transaction(s)`);
   } catch (e) {
     logger(`failed to merge Isracard pending`, e);
+  }
+}
+
+/**
+ * budgetman (opt-in via `scraping.recordFibiBalance`): persist FIBI's live
+ * balance for this run (see fibiBalance.ts). Only when FIBI returned data. The
+ * `fibi balance:` line goes to stdout only when MONEYMAN_UNSAFE_STDOUT is on
+ * (where amounts are already printed); otherwise to the debug logger. Best
+ * effort — never fails the scrape.
+ */
+async function recordFibiBalance(results: AccountScrapeResult[]) {
+  const { recordFibiBalance: enabled, fibiBalanceDir } =
+    config.options.scraping;
+  if (!enabled) return;
+  try {
+    const records = buildFibiBalanceRecords(results);
+    if (records.length === 0) {
+      logger("recordFibiBalance: FIBI returned no data this run; not written");
+      return;
+    }
+    const dir = fibiBalanceDir || path.join(process.cwd(), "output");
+    await writeFibiBalance(dir, records);
+    for (const r of records) {
+      const line =
+        `fibi balance: ${r.balance.toFixed(2)} (current; includes` +
+        ` ${r.pendingCount} pending = ${r.pendingTotal.toFixed(2)})`;
+      if (unsafeStdout) console.log(line);
+      else logger(line);
+    }
+  } catch (e) {
+    logger("recordFibiBalance failed", e);
   }
 }
 

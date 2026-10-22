@@ -177,6 +177,7 @@ describe("GoogleSheetsStorage", () => {
             includePendingCharges: false,
             enrichCardChargeDates: false,
             dropStalePendingDays: 0,
+            recordFibiBalance: false,
             transactionHashType: "",
             additionalTransactionInfo: false,
             includeRawTransaction: false,
