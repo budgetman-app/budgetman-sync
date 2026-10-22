@@ -89,6 +89,18 @@ export interface IncomingTx {
   matchDate?: string;
   payeeName: string;
   notes: string;
+  /**
+   * May this incoming row MOVE THE DATE of an existing row that is already
+   * CLEARED? Default (undefined/true) = yes, the original behavior. The provider
+   * sets it false under `clearOnFibiSettlement` for a card charge that lacks a
+   * confirmed FIBI settlement match (`bankSettled`): a cleared card row's date is
+   * FIBI's posting date and only FIBI evidence may move it. Without this a run in
+   * which the drill-down missed the charge (out of window, or FIBI returned no
+   * data at all) re-dated every cleared 0041 row from its FIBI charge date back to
+   * the purchase date via the age fallback, and the next good run moved it back.
+   * Never affects amount/cleared/imported_id, adds, or uncleared rows.
+   */
+  redateCleared?: boolean;
 }
 
 export interface PlannedAdd {
@@ -244,6 +256,15 @@ export interface PlanOptions {
    * windowed `existing` rows. Absent => windowed-only, as before.
    */
   takenImportedIds?: ReadonlySet<string>;
+  /**
+   * Leave every EXISTING row exactly as it is: no amount/date/cleared/imported_id
+   * change. Twins are still matched and consumed (so nothing is re-added as a
+   * duplicate) and genuinely NEW rows are still added; only a placeholder-payee
+   * refresh (pure issuer evidence) is still applied. The provider sets this for a
+   * run whose bank side returned no data, so decisions that depend on that
+   * evidence are deferred to the next good run instead of churning the ledger.
+   */
+  freezeExisting?: boolean;
 }
 
 export function planActualUpsert(
@@ -273,6 +294,30 @@ export function planActualUpsert(
   const isTaken = (id: string): boolean =>
     byImportedId.has(id) || Boolean(taken?.has(id));
   const usedNewIds = new Set<string>(); // imported_ids minted for adds this run
+  let frozen = 0; // updates suppressed by `freezeExisting`
+
+  // Emit an update to an existing row (+ its report lines). Under freezeExisting
+  // only a payee refresh survives; anything else is counted and dropped.
+  const pushUpdate = (
+    id: string,
+    fields: PlannedUpdate["fields"],
+    lines: string[],
+  ): void => {
+    if (options.freezeExisting) {
+      const { payeeName } = fields;
+      if (Object.keys(fields).some((k) => k !== "payeeName")) frozen++;
+      if (!payeeName) return;
+      fields = { payeeName };
+      lines = [`payee resolved: טרם נקלט -> ${payeeName}`];
+    }
+    updates.push({ id, fields });
+    report.push(...lines);
+  };
+
+  // A cleared row's date may be moved only by an incoming row allowed to (see
+  // IncomingTx.redateCleared).
+  const mayRedate = (e: ExistingActualTx, tx: IncomingTx): boolean =>
+    !(e.cleared && tx.redateCleared === false);
 
   const matchDateOf = (tx: IncomingTx): string => tx.matchDate ?? tx.date;
 
@@ -344,9 +389,10 @@ export function planActualUpsert(
       if (twin) {
         consumed.add(twin.id);
         const fields: PlannedUpdate["fields"] = {};
+        const lines: string[] = [];
         if (twin.amount !== tx.amount) {
           fields.amount = tx.amount;
-          report.push(
+          lines.push(
             `pending updated: ${tx.payeeName} ₪${ils(twin.amount)}→₪${ils(tx.amount)}`,
           );
         }
@@ -355,10 +401,11 @@ export function planActualUpsert(
         if (
           isSignatureKey(tx.baseKey) &&
           twin.date &&
-          twin.date !== matchDate
+          twin.date !== matchDate &&
+          mayRedate(twin, tx)
         ) {
           fields.date = matchDate;
-          report.push(
+          lines.push(
             `pending re-dated: ${tx.payeeName} ${twin.date}→${matchDate}`,
           );
         }
@@ -374,7 +421,7 @@ export function planActualUpsert(
           fields.cleared = true;
         }
         if (Object.keys(fields).length > 0) {
-          updates.push({ id: twin.id, fields });
+          pushUpdate(twin.id, fields, lines);
         }
       } else {
         adds.push({
@@ -397,7 +444,10 @@ export function planActualUpsert(
         // date) under an id that equals this settledImportedId and got stuck —
         // finalize it IN PLACE: flip cleared (and fix the date under
         // updateDateOnSettle) without touching amount/category/notes/imported_id.
-        const dateOk = !options.updateDateOnSettle || prior.date === tx.date;
+        const dateOk =
+          !options.updateDateOnSettle ||
+          prior.date === tx.date ||
+          !mayRedate(prior, tx);
         // Refresh a stale "טרם נקלט" placeholder to the now-resolved merchant —
         // only while the row's CURRENT payee is still the placeholder (so it runs
         // once, and never overrides an owner-edited payee).
@@ -413,35 +463,43 @@ export function planActualUpsert(
             : undefined;
         if (prior.cleared && dateOk) {
           if (refreshPayee) {
-            updates.push({ id: prior.id, fields: { payeeName: refreshPayee } });
-            report.push(`payee resolved: טרם נקלט -> ${refreshPayee}`);
+            pushUpdate(prior.id, { payeeName: refreshPayee }, [
+              `payee resolved: טרם נקלט -> ${refreshPayee}`,
+            ]);
           }
           continue; // otherwise a true no-op
         }
         const fields: PlannedUpdate["fields"] = { cleared: true };
-        if (options.updateDateOnSettle && prior.date !== tx.date) {
+        if (
+          options.updateDateOnSettle &&
+          prior.date !== tx.date &&
+          mayRedate(prior, tx)
+        ) {
           fields.date = tx.date;
         }
         if (refreshPayee) fields.payeeName = refreshPayee;
-        updates.push({ id: prior.id, fields });
-        report.push(`cleared stuck row: ${tx.payeeName} ₪${ils(tx.amount)}`);
+        pushUpdate(prior.id, fields, [
+          `cleared stuck row: ${tx.payeeName} ₪${ils(tx.amount)}`,
+        ]);
         continue;
       }
       const twin = findTwin(tx.baseKey, matchDate);
       if (twin) {
         consumed.add(twin.id);
-        updates.push({
-          id: twin.id,
-          fields: {
+        pushUpdate(
+          twin.id,
+          {
             amount: tx.amount,
             cleared: true,
             imported_id: tx.settledImportedId,
             // notes deliberately untouched — preserve the owner's own text.
-            ...(options.updateDateOnSettle ? { date: tx.date } : {}),
+            ...(options.updateDateOnSettle && mayRedate(twin, tx)
+              ? { date: tx.date }
+              : {}),
           },
-        });
-        report.push(
-          `finalized: ${tx.payeeName} ₪${ils(twin.amount)}→₪${ils(tx.amount)}`,
+          [
+            `finalized: ${tx.payeeName} ₪${ils(twin.amount)}→₪${ils(tx.amount)}`,
+          ],
         );
       } else {
         adds.push({
@@ -457,5 +515,10 @@ export function planActualUpsert(
     }
   }
 
+  if (frozen > 0) {
+    report.push(
+      `frozen: ${frozen} update(s) to existing rows suppressed (freezeExisting)`,
+    );
+  }
   return { adds, updates, report };
 }

@@ -1604,3 +1604,205 @@ describe("ActualBudgetStorage card-pending reconciliation (domestic, cross-sourc
     expect(rows[0].amount).toBe(-5920);
   });
 });
+
+describe("ActualBudgetStorage FIBI-empty run guard", () => {
+  beforeEach(() => resetStore());
+
+  const DAY = 86_400_000;
+  const isoOffset = (days: number) =>
+    new Date(Date.now() + days * DAY).toISOString();
+  const OLD = isoOffset(-10); // >= the 0041 settle lag
+  const CHARGE = isoOffset(-7); // FIBI charge date of the settled 0041 charge
+  const NEW_PURCHASE = isoOffset(-8);
+  const NEW_CHARGE = isoOffset(-6);
+  const FX_PURCHASE = isoOffset(-2);
+
+  const cfg = {
+    clearOnFibiSettlement: true,
+    anchorFxToFibi: true,
+    excludeDescriptions: ["אושר-ישרא", "ישראכרט"],
+  };
+
+  const FIBI_OK = {
+    accountResults: [
+      { companyId: "beinleumi", success: true, accountCount: 1, txnCount: 2 },
+      { companyId: "isracard", success: true, accountCount: 1, txnCount: 3 },
+    ],
+  };
+  const FIBI_FAILED = {
+    accountResults: [
+      {
+        companyId: "beinleumi",
+        success: false,
+        errorType: "TIMEOUT",
+        errorMessage: "navigation timeout",
+      },
+      { companyId: "isracard", success: true, accountCount: 1, txnCount: 3 },
+    ],
+  };
+  const FIBI_ZERO = {
+    accountResults: [
+      { companyId: "beinleumi", success: true, accountCount: 1, txnCount: 0 },
+      { companyId: "isracard", success: true, accountCount: 1, txnCount: 3 },
+    ],
+  };
+
+  const fibi = (over: Partial<TransactionRow>) =>
+    row({
+      account: "123456",
+      companyId: "beinleumi" as TransactionRow["companyId"],
+      originalCurrency: "ILS",
+      ...over,
+    });
+  // FIBI's FX auth hold for the USD 29 charge (₪92.07, FIBI's re-quote).
+  const fxHold = () =>
+    fibi({
+      description: "דירקט מטח אושר-ישרא",
+      originalAmount: -92.07,
+      chargedAmount: -92.07,
+      status: TransactionStatuses.Pending,
+      date: FX_PURCHASE,
+      uniqueId: "0000001",
+    });
+  // FIBI's aggregate 0041 settlement debit (excluded; only a "FIBI ran" row here).
+  const settlementDebit = () =>
+    fibi({
+      description: 'ישראכרט בע"מ - 0041',
+      originalAmount: -100,
+      chargedAmount: -100,
+      status: TransactionStatuses.Completed,
+      date: CHARGE,
+      uniqueId: "0000002",
+    });
+  // A settled 0041 domestic charge, already posted on FIBI on CHARGE.
+  const c41 = (over: Partial<TransactionRow> = {}) =>
+    row({
+      description: "Upapp",
+      originalCurrency: "ILS",
+      originalAmount: -100,
+      chargedAmount: -100,
+      status: TransactionStatuses.Completed,
+      date: OLD,
+      processedDate: isoOffset(15), // Isracard's monthly placeholder
+      uniqueId: "c41",
+      ...over,
+    });
+  const fx = () =>
+    row({
+      description: "ANYMAILFINDER COM",
+      originalAmount: -29,
+      originalCurrency: "USD",
+      chargedAmount: -90.04,
+      status: TransactionStatuses.Pending,
+      date: FX_PURCHASE,
+      uniqueId: "amf-p",
+    });
+  const newCharge = (over: Partial<TransactionRow> = {}) =>
+    row({
+      description: "NEW SHOP",
+      originalCurrency: "ILS",
+      originalAmount: -45,
+      chargedAmount: -45,
+      status: TransactionStatuses.Completed,
+      date: NEW_PURCHASE,
+      processedDate: isoOffset(15),
+      uniqueId: "n1",
+      ...over,
+    });
+
+  const saveCtx = (txns: TransactionRow[], context: unknown) =>
+    new ActualBudgetStorage(makeConfig(cfg)).saveTransactions(
+      txns,
+      async () => {},
+      context as any,
+    );
+  const goodRun = () => [
+    fxHold(),
+    settlementDebit(),
+    c41({ bankSettled: true, processedDate: CHARGE }),
+    fx(),
+  ];
+  const snapshot = () =>
+    storeOf()
+      .map((r) => ({
+        imported_id: r.imported_id,
+        date: r.date,
+        amount: r.amount,
+        cleared: r.cleared,
+      }))
+      .sort((a, b) => a.imported_id.localeCompare(b.imported_id));
+
+  it("FIBI failed: cleared rows keep their FIBI date/amount, a new Isracard charge still imports (uncleared)", async () => {
+    await saveCtx(goodRun(), FIBI_OK);
+    const before = snapshot();
+    expect(before).toHaveLength(2);
+    const settled = storeOf().find((r) => r.payee_name === "Upapp")!;
+    expect(settled.cleared).toBe(true);
+    expect(settled.date).toBe(toJerusalemDate(CHARGE));
+    const held = storeOf().find((r) => r.payee_name === "ANYMAILFINDER COM")!;
+    expect(held.cleared).toBe(true);
+    expect(held.amount).toBe(-9207); // FIBI's hold amount
+
+    // FIBI-empty run: no FIBI rows, no drill-down mark, no hold; a NEW charge.
+    await saveCtx([c41(), fx(), newCharge()], FIBI_FAILED);
+    const after = storeOf();
+    expect(after).toHaveLength(3); // only the genuinely new row was added
+    const s2 = after.find((r) => r.payee_name === "Upapp")!;
+    expect(s2.date).toBe(toJerusalemDate(CHARGE)); // NOT re-dated to purchase
+    expect(s2.cleared).toBe(true);
+    const h2 = after.find((r) => r.payee_name === "ANYMAILFINDER COM")!;
+    expect(h2.amount).toBe(-9207); // anchor NOT reverted to Isracard's ₪90.04
+    expect(h2.cleared).toBe(true);
+    const n = after.find((r) => r.payee_name === "NEW SHOP")!;
+    expect(n.cleared).toBe(false); // nothing confirms it is on FIBI
+    expect(n.date).toBe(toJerusalemDate(NEW_PURCHASE));
+    expect(n.amount).toBe(-4500);
+
+    // Next good run: the new charge settles in place (no duplicate) on its FIBI
+    // charge date; the existing rows are untouched.
+    const good2 = [
+      ...goodRun(),
+      newCharge({ bankSettled: true, processedDate: NEW_CHARGE }),
+    ];
+    await saveCtx(good2, FIBI_OK);
+    expect(storeOf()).toHaveLength(3);
+    const n2 = storeOf().find((r) => r.payee_name === "NEW SHOP")!;
+    expect(n2.cleared).toBe(true);
+    expect(n2.date).toBe(toJerusalemDate(NEW_CHARGE));
+    const stable = snapshot();
+    await saveCtx(good2, FIBI_OK); // a further good run is a no-op
+    expect(snapshot()).toEqual(stable);
+  });
+
+  it("FIBI 'succeeded' with 0 transactions trips the same guard", async () => {
+    await saveCtx(goodRun(), FIBI_OK);
+    const before = snapshot();
+    await saveCtx([c41(), fx()], FIBI_ZERO);
+    expect(snapshot()).toEqual(before); // no churn at all
+  });
+
+  it("a normal run (FIBI present) without a drill-down match does not re-date a cleared 0041 row", async () => {
+    await saveCtx(goodRun(), FIBI_OK);
+    // FIBI ran (hold + debit present) but the drill-down missed c41 this time:
+    // the 0041 age fallback applies, yet it must not move the cleared row's date.
+    await saveCtx([fxHold(), settlementDebit(), c41(), fx()], FIBI_OK);
+    const s = storeOf().find((r) => r.payee_name === "Upapp")!;
+    expect(s.date).toBe(toJerusalemDate(CHARGE));
+    expect(s.cleared).toBe(true);
+  });
+
+  it("regression: with FIBI present, a NEW old 0041 charge still clears via the age fallback", async () => {
+    await saveCtx([fxHold(), settlementDebit(), newCharge()], FIBI_OK);
+    const n = storeOf().find((r) => r.payee_name === "NEW SHOP")!;
+    expect(n.cleared).toBe(true);
+    expect(n.date).toBe(toJerusalemDate(NEW_PURCHASE));
+  });
+
+  it("does not trip when FIBI is not part of the setup (no beinleumi result or account)", async () => {
+    await saveCtx([newCharge()], {
+      accountResults: [{ companyId: "isracard", success: true, txnCount: 1 }],
+    });
+    const n = storeOf().find((r) => r.payee_name === "NEW SHOP")!;
+    expect(n.cleared).toBe(true); // age fallback still active
+  });
+});

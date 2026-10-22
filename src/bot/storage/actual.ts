@@ -8,7 +8,11 @@ import fs from "node:fs/promises";
 import * as os from "os";
 import * as path from "path";
 import type { MoneymanConfig } from "../../config.js";
-import { TransactionRow, TransactionStorage } from "../../types.js";
+import type {
+  SaveContext,
+  TransactionRow,
+  TransactionStorage,
+} from "../../types.js";
 import { createLogger } from "../../utils/logger.js";
 import { formatUnknownError } from "../../utils/utils.js";
 import { createSaveStats, SaveStats } from "../saveStats.js";
@@ -79,6 +83,11 @@ export class ActualBudgetStorage implements TransactionStorage {
   // of `fxOverrides`; both kinds of FIBI-held charge are CLEARED under
   // `clearOnFibiSettlement` (the FX one additionally carries FIBI's hold amount).
   private fibiDomesticHolds = new Set<TransactionRow>();
+  // Per-save: FIBI (beinleumi) contributed NO rows this run although it is part
+  // of the run (failed scrape, or a "successful" empty one). Only ever true under
+  // `clearOnFibiSettlement` / `anchorFxToFibi`, and only when the caller passed a
+  // SaveContext (production always does). See detectFibiMissing.
+  private fibiMissing = false;
   // payee name <-> id caches for the placeholder-payee refresh (lazy-loaded).
   private payeeIdByName = new Map<string, string>();
   private payeeNameById = new Map<string, string>();
@@ -114,6 +123,7 @@ export class ActualBudgetStorage implements TransactionStorage {
   async saveTransactions(
     txns: Array<TransactionRow>,
     onProgress: (status: string) => Promise<void>,
+    context?: SaveContext,
   ): Promise<SaveStats> {
     await Promise.all([onProgress("Initializing"), this.init()]);
 
@@ -138,6 +148,14 @@ export class ActualBudgetStorage implements TransactionStorage {
       this.fibiDomesticHolds = this.config.storage.actual?.clearOnFibiSettlement
         ? this.computeDomesticHolds(txns)
         : new Set();
+
+      const missingReason = this.detectFibiMissing(txns, context);
+      this.fibiMissing = missingReason !== null;
+      if (missingReason !== null) {
+        logger(
+          `FIBI returned no data this run (${missingReason}) — FIBI-dependent updates suppressed: existing rows left unchanged, new card charges import uncleared`,
+        );
+      }
 
       const kept = this.applyDescriptionExclusions(txns, stats);
 
@@ -307,6 +325,44 @@ export class ActualBudgetStorage implements TransactionStorage {
         `Failed to initialize Actual Budget: ${formatUnknownError(error)}`,
       );
     }
+  }
+
+  /**
+   * budgetman FIBI-empty guard (under `clearOnFibiSettlement` / `anchorFxToFibi`).
+   * Every FIBI-dependent decision — clearing a card charge, dating it on FIBI's
+   * charge date, anchoring an FX charge to FIBI's hold amount — reads FIBI rows
+   * from THIS run. Some runs get none (the FIBI scrape failed, or "succeeded" with
+   * zero rows), and then the ABSENCE of FIBI signals looked like evidence: the
+   * 0041 age fallback re-dated ~50 already-cleared rows from their FIBI charge date
+   * back to the purchase date and FX anchors reverted to Isracard's amount; the
+   * next good run moved everything back. Returns a human-readable reason when FIBI
+   * is part of the run (a beinleumi scrape result, or a configured beinleumi
+   * account) yet contributed no rows; null otherwise. Without a SaveContext (legacy
+   * callers) it never trips. A genuinely quiet FIBI window (0 rows) also trips —
+   * still safe: nothing is changed, new rows are only added (uncleared).
+   */
+  private detectFibiMissing(
+    txns: Array<TransactionRow>,
+    context?: SaveContext,
+  ): string | null {
+    const actual = this.config.storage.actual;
+    if (!(actual?.clearOnFibiSettlement || actual?.anchorFxToFibi)) return null;
+    const results = context?.accountResults;
+    if (!results) return null;
+    const fibi = results.filter((r) => r.companyId === CompanyTypes.beinleumi);
+    const configured = (this.config.accounts ?? []).some(
+      (a) => a.companyId === CompanyTypes.beinleumi,
+    );
+    if (fibi.length === 0 && !configured) return null; // FIBI not in this setup
+    if (txns.some((t) => t.companyId === CompanyTypes.beinleumi)) return null;
+    if (fibi.length === 0) return "FIBI was not scraped this run";
+    return fibi
+      .map((r) =>
+        r.success
+          ? `scrape succeeded with ${r.txnCount ?? 0} transaction(s) in ${r.accountCount ?? 0} account(s)`
+          : `scrape failed: ${r.errorType ?? "unknown"}${r.errorMessage ? ` ${r.errorMessage.slice(0, 200)}` : ""}`,
+      )
+      .join("; ");
   }
 
   private excludePatterns(): RegExp[] {
@@ -704,6 +760,7 @@ export class ActualBudgetStorage implements TransactionStorage {
         cardChargeDate = keyDate; // on FIBI as a live auth-hold: clear on purchase date
       } else if (
         this.isCard0041(tx) &&
+        !this.fibiMissing && // no FIBI data => the signals' absence proves nothing
         daysAgo(keyDate, today) >= FIBI_SETTLE_LAG_DAYS
       ) {
         cardChargeDate = keyDate; // 0041-only settle fallback: cleared on the purchase date
@@ -829,6 +886,13 @@ export class ActualBudgetStorage implements TransactionStorage {
       matchDate: keyDate,
       payeeName: tx.description,
       notes: tx.memo ?? "",
+      // Under clearOnFibiSettlement a CLEARED card row is dated on FIBI's posting
+      // date; only a confirmed FIBI settlement match may move it. Without one (the
+      // 0041 age fallback, a FIBI hold, an FX anchor) a cleared row keeps its date.
+      // Non-card FIBI rows are their own evidence (FIBI re-stamps them) and other
+      // configs are unchanged.
+      redateCleared:
+        !clearOnFibiSettlement || !isCardChargeRow || Boolean(tx.bankSettled),
     };
   }
 
@@ -942,6 +1006,8 @@ export class ActualBudgetStorage implements TransactionStorage {
           this.config.storage.actual?.clearOnChargeDate ||
           this.config.storage.actual?.clearOnFibiSettlement,
         ),
+        // No FIBI data this run: touch no existing row, only add new ones.
+        freezeExisting: this.fibiMissing,
       });
       logger(
         `[${accountName}] upsert plan: ${plan.adds.length} add, ${plan.updates.length} update`,

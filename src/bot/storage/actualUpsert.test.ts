@@ -770,3 +770,212 @@ describe("placeholder payee refresh (טרם נקלט)", () => {
     expect(updates).toHaveLength(0);
   });
 });
+
+describe("redateCleared: a cleared row's date moves only on confirmed evidence", () => {
+  const SIG = "pend:sig_fx1";
+  const opts = { updateDateOnSettle: true };
+
+  it("settled row whose cleared prior sits on another date: no re-date when redateCleared=false", () => {
+    // The FIBI-empty / drill-down-miss churn: prior cleared on the FIBI charge
+    // date (07-06); the age fallback now offers the purchase date (07-03).
+    const plan = planActualUpsert(
+      [settled({ date: "2026-07-03", redateCleared: false })],
+      [
+        existingPending({
+          imported_id: SETTLED_ID,
+          cleared: true,
+          date: "2026-07-06",
+        }),
+      ],
+      opts,
+    );
+    expect(plan.updates).toHaveLength(0); // true no-op
+    expect(plan.adds).toHaveLength(0);
+  });
+
+  it("the same prior IS re-dated when the incoming row carries a confirmed settlement", () => {
+    const plan = planActualUpsert(
+      [settled({ date: "2026-07-06", redateCleared: true })],
+      [
+        existingPending({
+          imported_id: SETTLED_ID,
+          cleared: true,
+          date: "2026-07-03",
+        }),
+      ],
+      opts,
+    );
+    expect(plan.updates).toEqual([
+      { id: "row1", fields: { cleared: true, date: "2026-07-06" } },
+    ]);
+  });
+
+  it("an UNCLEARED stuck prior still gets cleared AND re-dated even with redateCleared=false", () => {
+    const plan = planActualUpsert(
+      [settled({ date: "2026-07-06", redateCleared: false })],
+      [
+        existingPending({
+          imported_id: SETTLED_ID,
+          cleared: false,
+          date: "2026-07-03",
+        }),
+      ],
+      opts,
+    );
+    expect(plan.updates).toEqual([
+      { id: "row1", fields: { cleared: true, date: "2026-07-06" } },
+    ]);
+  });
+
+  it("finalizing a CLEARED twin without a confirmed settlement keeps the twin's date", () => {
+    // e.g. an FX charge cleared while FIBI held it; it settles via the age
+    // fallback (no drill-down attribution): amount/id finalize, date stays.
+    const plan = planActualUpsert(
+      [
+        settled({
+          baseKey: SIG,
+          date: "2026-07-04",
+          amount: -9004,
+          redateCleared: false,
+        }),
+      ],
+      [
+        existingPending({
+          imported_id: SIG,
+          cleared: true,
+          amount: -9207,
+          date: "2026-07-03",
+        }),
+      ],
+      opts,
+    );
+    expect(plan.updates).toEqual([
+      {
+        id: "row1",
+        fields: { amount: -9004, cleared: true, imported_id: SETTLED_ID },
+      },
+    ]);
+  });
+
+  it("finalizing a cleared twin on a confirmed settlement (FX residual / hold -> settlement) moves it to the charge date", () => {
+    const plan = planActualUpsert(
+      [settled({ baseKey: SIG, date: "2026-07-06", redateCleared: true })],
+      [
+        existingPending({
+          imported_id: SIG,
+          cleared: true,
+          date: "2026-07-03",
+        }),
+      ],
+      opts,
+    );
+    expect(plan.updates[0].fields.date).toBe("2026-07-06");
+  });
+
+  it("pending signature drift does not re-date a cleared card twin, but still re-dates an uncleared one", () => {
+    const tx = pending({
+      baseKey: SIG,
+      date: "2026-07-04",
+      matchDate: "2026-07-04",
+      redateCleared: false,
+    });
+    const cleared = planActualUpsert(
+      [tx],
+      [
+        existingPending({
+          imported_id: SIG,
+          cleared: true,
+          date: "2026-07-03",
+        }),
+      ],
+    );
+    expect(cleared.updates).toHaveLength(0);
+    const uncleared = planActualUpsert(
+      [tx],
+      [
+        existingPending({
+          imported_id: SIG,
+          cleared: false,
+          date: "2026-07-03",
+        }),
+      ],
+    );
+    expect(uncleared.updates).toEqual([
+      { id: "row1", fields: { date: "2026-07-04" } },
+    ]);
+  });
+});
+
+describe("freezeExisting (bank side returned no data this run)", () => {
+  const SIG = "pend:sig_fx1";
+
+  it("touches no existing row, still adds a genuinely new one, never duplicates a matched twin", () => {
+    const plan = planActualUpsert(
+      [
+        // FX row cleared at FIBI's hold amount; Isracard now reports its own.
+        pending({ baseKey: SIG, amount: -9004, settledImportedId: "s-fx" }),
+        // An already-settled cleared row the age fallback would re-date.
+        settled({ settledImportedId: "s-0041", date: "2026-07-03" }),
+        // A brand-new charge.
+        pending({
+          baseKey: "pend:sig_new",
+          settledImportedId: "s-new",
+          payeeName: "NEW SHOP",
+          amount: -1500,
+        }),
+      ],
+      [
+        existingPending({
+          id: "fx",
+          imported_id: SIG,
+          cleared: true,
+          amount: -9207,
+          date: "2026-07-03",
+        }),
+        existingPending({
+          id: "c41",
+          imported_id: "s-0041",
+          cleared: true,
+          date: "2026-07-06",
+        }),
+      ],
+      { updateDateOnSettle: true, freezeExisting: true },
+    );
+    expect(plan.updates).toHaveLength(0);
+    expect(plan.adds).toHaveLength(1);
+    expect(plan.adds[0]).toMatchObject({
+      imported_id: "pend:sig_new",
+      payee_name: "NEW SHOP",
+      cleared: false,
+    });
+    expect(plan.report).toContain(
+      "frozen: 2 update(s) to existing rows suppressed (freezeExisting)",
+    );
+  });
+
+  it("still refreshes a placeholder payee (issuer evidence), without clearing/re-dating", () => {
+    const plan = planActualUpsert(
+      [settled({ payeeName: "REAL MERCHANT", date: "2026-07-03" })],
+      [
+        existingPending({
+          imported_id: SETTLED_ID,
+          cleared: false,
+          date: "2026-07-06",
+          payee_name: "טרם נקלט",
+        }),
+      ],
+      { updateDateOnSettle: true, freezeExisting: true },
+    );
+    expect(plan.updates).toEqual([
+      { id: "row1", fields: { payeeName: "REAL MERCHANT" } },
+    ]);
+  });
+
+  it("off by default: the same inputs produce the normal updates", () => {
+    const plan = planActualUpsert(
+      [pending({ baseKey: SIG, amount: -9004 })],
+      [existingPending({ imported_id: SIG, cleared: true, amount: -9207 })],
+    );
+    expect(plan.updates).toEqual([{ id: "row1", fields: { amount: -9004 } }]);
+  });
+});
