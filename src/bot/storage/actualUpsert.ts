@@ -101,6 +101,17 @@ export interface IncomingTx {
    * Never affects amount/cleared/imported_id, adds, or uncleared rows.
    */
   redateCleared?: boolean;
+  /**
+   * The card issuer's raw merchant text, set by the provider ONLY for a card-issuer
+   * (Isracard) charge. Its presence turns on the card-twin guards for this row's
+   * signature key (see `cardTwinCompatible`): a card's `pend:sig_` key is just
+   * |amount|+currency+card, so every ₪6 Lime ride, and any other ₪6 charge on the
+   * same card, shares one key. Within the ±DRIFT_WINDOW_DAYS window that collapsed
+   * genuinely different charges (a settled ₪6 at one merchant "superseded" a new
+   * ₪6 pending at another, which was then never imported). Absent (non-card rows,
+   * legacy callers) => matching is exactly as before.
+   */
+  cardMerchant?: string;
 }
 
 export interface PlannedAdd {
@@ -225,11 +236,87 @@ function isSignatureKey(base: string): boolean {
  * in-window (0) — only the signature path consults dates, and the provider
  * always supplies them. */
 function daysApart(a?: string, b?: string): number {
+  return Math.abs(daysFrom(a, b));
+}
+
+/** Signed whole days from `a` to `b` (b − a); 0 when either is unknown. */
+function daysFrom(a?: string, b?: string): number {
   if (!a || !b) return 0;
   const da = Date.parse(`${a}T00:00:00Z`);
   const db = Date.parse(`${b}T00:00:00Z`);
   if (Number.isNaN(da) || Number.isNaN(db)) return 0;
-  return Math.abs(da - db) / 86_400_000;
+  return (db - da) / 86_400_000;
+}
+
+/**
+ * Card twins: a card authorization (the pending view) always PRECEDES its capture
+ * (the settled view). A pending purchased more than this many days AFTER a settled
+ * charge's purchase date cannot be that charge's authorization (1 day of slack for
+ * the Asia/Jerusalem day boundary). Lime authorizes a ride and can capture it a day
+ * or two later, so the pending may legitimately be EARLIER — never later.
+ */
+export const CARD_AUTH_AFTER_CAPTURE_SLACK_DAYS = 1;
+
+/** Tokens too generic to show two merchant names refer to the same business. */
+const MERCHANT_STOP_TOKENS = new Set([
+  "com",
+  "www",
+  "net",
+  "ltd",
+  "inc",
+  "llc",
+]);
+
+function merchantNorm(name: string | null | undefined): string {
+  return (name ?? "")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLocaleLowerCase();
+}
+
+/**
+ * Do two merchant strings name CLEARLY DIFFERENT businesses? Deliberately lenient:
+ * the issuer reformats one merchant across its feeds ("LIME* RIDE RUUL" vs
+ * "LIME  RIDE RUUL", "סיטי מרקט בכיכר חולון בע"מ" vs "סיטי מרקט בכיכר חולו",
+ * "PAYPAL *NETFLIX" vs "NETFLIX.COM"), so they conflict ONLY when both are known,
+ * neither is the "טרם נקלט" placeholder, neither is a prefix of the other, and
+ * they share no significant (>= 3 chars, non-generic) word. Anything less certain
+ * is treated as compatible, i.e. matching falls back to the pre-guard behavior.
+ */
+export function merchantsConflict(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  if (isPlaceholderPayee(a) || isPlaceholderPayee(b)) return false;
+  const na = merchantNorm(a);
+  const nb = merchantNorm(b);
+  if (!na || !nb) return false;
+  if (na.startsWith(nb) || nb.startsWith(na)) return false;
+  const words = (s: string) =>
+    s.split(" ").filter((w) => w.length >= 3 && !MERCHANT_STOP_TOKENS.has(w));
+  const wa = words(na);
+  const wb = new Set(words(nb));
+  if (wa.length === 0 || wb.size === 0) return false;
+  return !wa.some((w) => wb.has(w));
+}
+
+/**
+ * May a card PENDING view (merchant `pendingMerchant`, purchase date
+ * `pendingDate`) and a card SETTLED view (`settledMerchant`, `settledDate`) be the
+ * same charge? Both the merchant and the auth-before-capture direction must allow
+ * it; unknown values never block.
+ */
+function cardTwinCompatible(
+  pendingMerchant: string | null | undefined,
+  pendingDate: string | undefined,
+  settledMerchant: string | null | undefined,
+  settledDate: string | undefined,
+): boolean {
+  if (merchantsConflict(pendingMerchant, settledMerchant)) return false;
+  return (
+    daysFrom(settledDate, pendingDate) <= CARD_AUTH_AFTER_CAPTURE_SLACK_DAYS
+  );
 }
 
 /**
@@ -324,22 +411,47 @@ export function planActualUpsert(
   // Find the unconsumed existing twin for a base key. Card/legacy keys match
   // exactly (as before); signature keys match the nearest row within the drift
   // window, so a re-stamped pending date still collapses onto the same row.
+  //
+  // Card guard (a card-issuer row, `tx.cardMerchant` set, on a signature key): an
+  // existing pending row whose imported merchant names a clearly different business
+  // is never this charge's twin, and a SETTLED charge never finalizes a pending row
+  // purchased after it (an authorization precedes its capture). Without it a
+  // settled ₪6 "רשת כוורת" finalized a different ₪6 "LIME* RIDE RUUL" pending row
+  // 3 days earlier (the row kept the Lime payee), and the real Lime settlement was
+  // then added as a separate row. Among the survivors an exact merchant match wins
+  // a date tie.
   const findTwin = (
-    baseKey: string,
+    tx: IncomingTx,
     matchDate: string,
   ): ExistingActualTx | undefined => {
+    const baseKey = tx.baseKey;
     const candidates = (pendingByBase.get(baseKey) ?? []).filter(
       (e) => !consumed.has(e.id),
     );
     if (candidates.length === 0) return undefined;
     if (!isSignatureKey(baseKey)) return candidates[0];
+    const card = tx.cardMerchant !== undefined;
     let best: ExistingActualTx | undefined;
-    let bestDelta = Infinity;
+    let bestScore = Infinity;
     for (const e of candidates) {
       const delta = daysApart(e.date, matchDate);
-      if (delta <= DRIFT_WINDOW_DAYS && delta < bestDelta) {
+      if (delta > DRIFT_WINDOW_DAYS) continue;
+      if (card) {
+        if (merchantsConflict(tx.cardMerchant, e.imported_payee)) continue;
+        if (
+          !tx.isPending &&
+          daysFrom(matchDate, e.date) > CARD_AUTH_AFTER_CAPTURE_SLACK_DAYS
+        )
+          continue;
+      }
+      const sameMerchant =
+        card &&
+        merchantNorm(tx.cardMerchant) !== "" &&
+        merchantNorm(tx.cardMerchant) === merchantNorm(e.imported_payee);
+      const score = delta * 2 + (sameMerchant ? 0 : 1);
+      if (score < bestScore) {
         best = e;
-        bestDelta = delta;
+        bestScore = score;
       }
     }
     return best;
@@ -366,13 +478,24 @@ export function planActualUpsert(
   // same scrape) would re-add a duplicate placeholder alongside the settled row.
   // For signature keys the settled must also be within the drift window (two
   // distinct same-signature rows in one batch must not cancel each other).
+  // A card pending (cardMerchant set) is superseded only by a settled view that
+  // can be its capture (cardTwinCompatible: no clearly different merchant, and not
+  // purchased after the settled one) — else a settled ₪6 at one merchant swallowed
+  // a NEW ₪6 pending at another a few days later, which never got a row at all.
   const settledList = incoming.filter((tx) => !tx.isPending);
   const isSuperseded = (p: IncomingTx): boolean =>
     settledList.some(
       (s) =>
         s.baseKey === p.baseKey &&
         (!isSignatureKey(p.baseKey) ||
-          daysApart(matchDateOf(s), matchDateOf(p)) <= DRIFT_WINDOW_DAYS),
+          (daysApart(matchDateOf(s), matchDateOf(p)) <= DRIFT_WINDOW_DAYS &&
+            (p.cardMerchant === undefined ||
+              cardTwinCompatible(
+                p.cardMerchant,
+                matchDateOf(p),
+                s.cardMerchant,
+                matchDateOf(s),
+              )))),
     );
   const planned = incoming.filter((tx) => !(tx.isPending && isSuperseded(tx)));
 
@@ -385,7 +508,7 @@ export function planActualUpsert(
       // once posted it stays posted; the enrichment window may just not re-drill
       // it). Idempotent. (Relies on a stable settledImportedId for the charge.)
       if (isTaken(tx.settledImportedId)) continue;
-      const twin = findTwin(tx.baseKey, matchDate);
+      const twin = findTwin(tx, matchDate);
       if (twin) {
         consumed.add(twin.id);
         const fields: PlannedUpdate["fields"] = {};
@@ -483,7 +606,7 @@ export function planActualUpsert(
         ]);
         continue;
       }
-      const twin = findTwin(tx.baseKey, matchDate);
+      const twin = findTwin(tx, matchDate);
       if (twin) {
         consumed.add(twin.id);
         pushUpdate(

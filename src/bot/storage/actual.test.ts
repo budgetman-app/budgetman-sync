@@ -959,6 +959,62 @@ describe("ActualBudgetStorage clearOnFibiSettlement", () => {
     expect(rows[0].category).toBe("cat-rf"); // owner category preserved
   });
 
+  it("(₪6 swallow) a new held ₪6 pending imports despite a settled ₪6 at another merchant 4 days earlier (hold dated a day before the purchase)", async () => {
+    // Production 2026-12-18: card 0041 already had a settled ₪6 "רשת כוורת"
+    // (purchase 4 days earlier) and a settled ₪6 Lime ride; a new ₪6 Lime ride
+    // arrived pending, FIBI auth-held a day EARLIER than Isracard's purchase date.
+    // All three share one pend:sig_ key; the settled כוורת "superseded" the new
+    // pending, so it was never imported and Actual cleared sat ₪6 above FIBI.
+    // Dummy ids/merchant data.
+    const six = { originalAmount: -6, chargedAmount: -6 };
+    const settledKaveret = cardTx({
+      ...six,
+      description: 'רשת כוורת בצה"ל -טלפ',
+      date: isoOffset(-5),
+      bankSettled: true,
+      processedDate: isoOffset(-4),
+      uniqueId: "kav-voucher",
+    });
+    const settledLimeA = cardTx({
+      ...six,
+      description: "LIME  RIDE RUUL",
+      date: isoOffset(-6),
+      bankSettled: true,
+      processedDate: isoOffset(-4),
+      uniqueId: "lime-a-voucher",
+    });
+    const pendingLimeB = cardTx({
+      ...six,
+      description: "LIME* RIDE RUUL",
+      status: TransactionStatuses.Pending,
+      date: isoOffset(-1),
+      uniqueId: "lime-b-pending",
+    });
+    const holdB = fibiHold({ ...six, date: isoOffset(-2), uniqueId: "hold-b" });
+    const opts = { ...cfg, excludeDescriptions: ["אושר-ישרא"] };
+
+    await save([settledKaveret, settledLimeA], opts);
+    expect(storeOf()).toHaveLength(2);
+
+    await save([settledKaveret, settledLimeA, pendingLimeB, holdB], opts);
+    let rows = storeOf();
+    expect(rows).toHaveLength(3);
+    const b = rows.find((r) => r.payee_name === "LIME* RIDE RUUL");
+    expect(b).toBeDefined();
+    expect(b.cleared).toBe(true); // on FIBI as a live hold
+    expect(b.date).toBe(toJerusalemDate(isoOffset(-1))); // purchase date
+    expect(b.amount).toBe(-600);
+    // The settled rows are untouched (no payee/merchant cross-over).
+    expect(rows.filter((r) => r.payee_name !== "LIME* RIDE RUUL")).toHaveLength(
+      2,
+    );
+
+    // Idempotent on the next run.
+    await save([settledKaveret, settledLimeA, pendingLimeB, holdB], opts);
+    rows = storeOf();
+    expect(rows).toHaveLength(3);
+  });
+
   it("(c) unmatched RECENT -> matched next run flips to cleared: single row, no dupe", async () => {
     await save([cardTx({ uniqueId: "c" })], cfg); // unmatched recent -> uncleared
     let rows = storeOf();

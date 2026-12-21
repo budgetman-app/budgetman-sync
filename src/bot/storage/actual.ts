@@ -893,6 +893,12 @@ export class ActualBudgetStorage implements TransactionStorage {
       // configs are unchanged.
       redateCleared:
         !clearOnFibiSettlement || !isCardChargeRow || Boolean(tx.bankSettled),
+      // Card-issuer rows carry their merchant so the planner never pairs two
+      // different same-amount charges on one card (their `pend:sig_` key is only
+      // |amount|+currency+card) — see IncomingTx.cardMerchant.
+      ...(tx.companyId === CompanyTypes.isracard
+        ? { cardMerchant: tx.description ?? "" }
+        : {}),
     };
   }
 
