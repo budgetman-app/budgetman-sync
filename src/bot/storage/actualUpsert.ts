@@ -105,7 +105,7 @@ export interface IncomingTx {
    * The card issuer's raw merchant text, set by the provider ONLY for a card-issuer
    * (Isracard) charge. Its presence turns on the card-twin guards for this row's
    * signature key (see `cardTwinCompatible`): a card's `pend:sig_` key is just
-   * |amount|+currency+card, so every ₪6 Lime ride, and any other ₪6 charge on the
+   * |amount|+currency+card, so every ₪6 Scoot ride, and any other ₪6 charge on the
    * same card, shares one key. Within the ±DRIFT_WINDOW_DAYS window that collapsed
    * genuinely different charges (a settled ₪6 at one merchant "superseded" a new
    * ₪6 pending at another, which was then never imported). Absent (non-card rows,
@@ -252,7 +252,7 @@ function daysFrom(a?: string, b?: string): number {
  * Card twins: a card authorization (the pending view) always PRECEDES its capture
  * (the settled view). A pending purchased more than this many days AFTER a settled
  * charge's purchase date cannot be that charge's authorization (1 day of slack for
- * the Asia/Jerusalem day boundary). Lime authorizes a ride and can capture it a day
+ * the Asia/Jerusalem day boundary). Scoot authorizes a ride and can capture it a day
  * or two later, so the pending may legitimately be EARLIER — never later.
  */
 export const CARD_AUTH_AFTER_CAPTURE_SLACK_DAYS = 1;
@@ -277,8 +277,8 @@ function merchantNorm(name: string | null | undefined): string {
 
 /**
  * Do two merchant strings name CLEARLY DIFFERENT businesses? Deliberately lenient:
- * the issuer reformats one merchant across its feeds ("LIME* RIDE RUUL" vs
- * "LIME  RIDE RUUL", "סיטי מרקט בכיכר חולון בע"מ" vs "סיטי מרקט בכיכר חולו",
+ * the issuer reformats one merchant across its feeds ("SCOOT* RIDE ACME" vs
+ * "SCOOT  RIDE ACME", "סופר דוגמה בכיכר העיר בע"מ" vs "סופר דוגמה בכיכר העי",
  * "PAYPAL *NETFLIX" vs "NETFLIX.COM"), so they conflict ONLY when both are known,
  * neither is the "טרם נקלט" placeholder, neither is a prefix of the other, and
  * they share no significant (>= 3 chars, non-generic) word. Anything less certain
@@ -416,8 +416,8 @@ export function planActualUpsert(
   // existing pending row whose imported merchant names a clearly different business
   // is never this charge's twin, and a SETTLED charge never finalizes a pending row
   // purchased after it (an authorization precedes its capture). Without it a
-  // settled ₪6 "רשת כוורת" finalized a different ₪6 "LIME* RIDE RUUL" pending row
-  // 3 days earlier (the row kept the Lime payee), and the real Lime settlement was
+  // settled ₪6 "קיוסק הדוגמה" finalized a different ₪6 "SCOOT* RIDE ACME" pending row
+  // 3 days earlier (the row kept the Scoot payee), and the real Scoot settlement was
   // then added as a separate row. Among the survivors an exact merchant match wins
   // a date tie.
   const findTwin = (

@@ -981,12 +981,12 @@ describe("freezeExisting (bank side returned no data this run)", () => {
   });
 });
 
-describe("card-twin guards: same-amount charges on one card (the ₪6 Lime swallow)", () => {
+describe("card-twin guards: same-amount charges on one card (the ₪6 Scoot swallow)", () => {
   // Every ₪6 charge on card 0041 shares ONE `pend:sig_` key (|amount|+currency+
-  // card). Production 2026-12: a settled ₪6 "רשת כוורת" (12-14) supersedes a new
-  // ₪6 Lime pending (12-18) in the same batch -> the Lime never got a row (Actual
+  // card). Production 2026-12: a settled ₪6 "קיוסק הדוגמה" (12-14) supersedes a new
+  // ₪6 Scoot pending (12-18) in the same batch -> the Scoot never got a row (Actual
   // cleared 6.00 above FIBI); and earlier the same settled row finalized a
-  // different Lime pending row (12-11), which kept the Lime payee.
+  // different Scoot pending row (12-11), which kept the Scoot payee.
   // Dummy ids throughout.
   const SIG6 = computeStableKey({
     originalAmount: -6,
@@ -1016,7 +1016,7 @@ describe("card-twin guards: same-amount charges on one card (the ₪6 Lime swall
       settledImportedId: `pending-${merchant}-${date}`,
       ...over,
     });
-  const KAVERET = 'רשת כוורת בצה"ל -טלפ';
+  const KIOSK = 'קיוסק הדוגמה בע"מ';
   const existingRow = (
     over: Partial<ExistingActualTx> = {},
   ): ExistingActualTx => ({
@@ -1026,43 +1026,49 @@ describe("card-twin guards: same-amount charges on one card (the ₪6 Lime swall
     cleared: true,
     notes: "",
     date: "2026-12-11",
-    imported_payee: "Lime* Ride Ruul", // Actual title-cases the imported payee
+    imported_payee: "Scoot* Ride Acme", // Actual title-cases the imported payee
     ...over,
   });
 
   it("merchantsConflict: only clearly different businesses conflict", () => {
-    expect(merchantsConflict("LIME* RIDE RUUL", KAVERET)).toBe(true);
-    expect(merchantsConflict("LIME* RIDE RUUL", "Lime  Ride Ruul")).toBe(false);
-    expect(merchantsConflict("LIME*2 RIDES RUUL", "LIME 2 RIDES RUUL")).toBe(
+    expect(merchantsConflict("SCOOT* RIDE ACME", KIOSK)).toBe(true);
+    expect(merchantsConflict("SCOOT* RIDE ACME", "Scoot  Ride Acme")).toBe(
+      false,
+    );
+    expect(merchantsConflict("SCOOT*2 RIDES ACME", "SCOOT 2 RIDES ACME")).toBe(
       false,
     );
     expect(
-      merchantsConflict('סיטי מרקט בכיכר חולון בע"מ', "סיטי מרקט בכיכר חולו"),
+      merchantsConflict('סופר דוגמה בכיכר העיר בע"מ', "סופר דוגמה בכיכר העי"),
     ).toBe(false);
     expect(merchantsConflict("PAYPAL *NETFLIX", "NETFLIX.COM")).toBe(false);
     expect(merchantsConflict("פז גז", "פז גז רמת גן")).toBe(false); // prefix
     expect(merchantsConflict("טרם נקלט", "תנובת השדה")).toBe(false); // placeholder
-    expect(merchantsConflict("", KAVERET)).toBe(false); // unknown
-    expect(merchantsConflict(null, KAVERET)).toBe(false);
+    expect(merchantsConflict("", KIOSK)).toBe(false); // unknown
+    expect(merchantsConflict(null, KIOSK)).toBe(false);
     expect(merchantsConflict("UPSTASH.COM", "RAILWAY.COM")).toBe(true);
   });
 
   it("(incident) a settled ₪6 at another merchant 4 days earlier no longer swallows the new ₪6 pending", () => {
-    // The 12-18 20:00 run: both settled rows already in Actual, the new Lime
+    // The 12-18 20:00 run: both settled rows already in Actual, the new Scoot
     // pending (FIBI-held -> cleared) must be ADDED.
     const incoming = [
-      card("LIME  RIDE RUUL", "2026-12-13", {
-        settledImportedId: "s-lime",
+      card("SCOOT  RIDE ACME", "2026-12-13", {
+        settledImportedId: "s-scoot",
         date: "2026-12-15", // FIBI charge date (row date); matchDate = purchase
       }),
-      card(KAVERET, "2026-12-14", {
+      card(KIOSK, "2026-12-14", {
         settledImportedId: "s-kav",
         date: "2026-12-15",
       }),
-      pending("LIME* RIDE RUUL", "2026-12-18"),
+      pending("SCOOT* RIDE ACME", "2026-12-18"),
     ];
     const existing = [
-      existingRow({ id: "r-lime", imported_id: "s-lime", date: "2026-12-15" }),
+      existingRow({
+        id: "r-scoot",
+        imported_id: "s-scoot",
+        date: "2026-12-15",
+      }),
       existingRow({ id: "r-kav", imported_id: "s-kav", date: "2026-12-15" }),
     ];
     const plan = planActualUpsert(incoming, existing, {
@@ -1073,7 +1079,7 @@ describe("card-twin guards: same-amount charges on one card (the ₪6 Lime swall
         imported_id: SIG6,
         date: "2026-12-18",
         amount: -600,
-        payee_name: "LIME* RIDE RUUL",
+        payee_name: "SCOOT* RIDE ACME",
         cleared: true,
       }),
     ]);
@@ -1091,11 +1097,11 @@ describe("card-twin guards: same-amount charges on one card (the ₪6 Lime swall
 
   it("(incident, next run) the added pending is recognised: no re-add, no update", () => {
     const incoming = [
-      card(KAVERET, "2026-12-14", {
+      card(KIOSK, "2026-12-14", {
         settledImportedId: "s-kav",
         date: "2026-12-15",
       }),
-      pending("LIME* RIDE RUUL", "2026-12-18"),
+      pending("SCOOT* RIDE ACME", "2026-12-18"),
     ];
     const existing = [
       existingRow({ id: "r-kav", imported_id: "s-kav", date: "2026-12-15" }),
@@ -1109,24 +1115,26 @@ describe("card-twin guards: same-amount charges on one card (the ₪6 Lime swall
   });
 
   it("(hypothesis a) a settled ₪6 never finalizes a different merchant's pending row; the right one does", () => {
-    // Existing cleared-while-pending Lime row (12-11). The settled כוורת (12-14) is
+    // Existing cleared-while-pending Scoot row (12-11). The settled הקיוסק (12-14) is
     // processed FIRST and is within the drift window, yet must not take it; the
-    // Lime capture (12-13, 2 days after its auth) finalizes it instead.
+    // Scoot capture (12-13, 2 days after its auth) finalizes it instead.
     const plan = planActualUpsert(
       [
-        card(KAVERET, "2026-12-14", { settledImportedId: "s-kav" }),
-        card("LIME  RIDE RUUL", "2026-12-13", { settledImportedId: "s-lime" }),
+        card(KIOSK, "2026-12-14", { settledImportedId: "s-kav" }),
+        card("SCOOT  RIDE ACME", "2026-12-13", {
+          settledImportedId: "s-scoot",
+        }),
       ],
-      [existingRow({ id: "r-lime-pending" })],
+      [existingRow({ id: "r-scoot-pending" })],
     );
     expect(plan.updates).toEqual([
       {
-        id: "r-lime-pending",
-        fields: { amount: -600, cleared: true, imported_id: "s-lime" },
+        id: "r-scoot-pending",
+        fields: { amount: -600, cleared: true, imported_id: "s-scoot" },
       },
     ]);
     expect(plan.adds).toEqual([
-      expect.objectContaining({ imported_id: "s-kav", payee_name: KAVERET }),
+      expect.objectContaining({ imported_id: "s-kav", payee_name: KIOSK }),
     ]);
   });
 
@@ -1135,8 +1143,8 @@ describe("card-twin guards: same-amount charges on one card (the ₪6 Lime swall
     // capture cannot precede its authorization, so A does not supersede B.
     const plan = planActualUpsert(
       [
-        card("LIME  RIDE RUUL", "2026-12-13", { settledImportedId: "s-a" }),
-        pending("LIME* RIDE RUUL", "2026-12-16"),
+        card("SCOOT  RIDE ACME", "2026-12-13", { settledImportedId: "s-a" }),
+        pending("SCOOT* RIDE ACME", "2026-12-16"),
       ],
       [existingRow({ id: "r-a", imported_id: "s-a", date: "2026-12-15" })],
     );
@@ -1146,7 +1154,7 @@ describe("card-twin guards: same-amount charges on one card (the ₪6 Lime swall
 
   it("ride B settling later finalizes ITS pending row, not ride A's", () => {
     const plan = planActualUpsert(
-      [card("LIME  RIDE RUUL", "2026-12-16", { settledImportedId: "s-b" })],
+      [card("SCOOT  RIDE ACME", "2026-12-16", { settledImportedId: "s-b" })],
       [
         existingRow({ id: "r-a-pending", date: "2026-12-13" }),
         existingRow({
@@ -1164,26 +1172,26 @@ describe("card-twin guards: same-amount charges on one card (the ₪6 Lime swall
     // Same batch, nothing in Actual yet.
     const batch = planActualUpsert(
       [
-        pending("LIME* RIDE RUUL", "2026-12-14", { cleared: false }),
-        card(KAVERET, "2026-12-14", { settledImportedId: "s-kav" }),
+        pending("SCOOT* RIDE ACME", "2026-12-14", { cleared: false }),
+        card(KIOSK, "2026-12-14", { settledImportedId: "s-kav" }),
       ],
       [],
     );
     expect(batch.adds.map((a) => a.payee_name).sort()).toEqual(
-      ["LIME* RIDE RUUL", KAVERET].sort(),
+      ["SCOOT* RIDE ACME", KIOSK].sort(),
     );
     expect(batch.adds.map((a) => a.imported_id).sort()).toEqual(
       [SIG6, "s-kav"].sort(),
     );
 
-    // Next run: the Lime pending row exists; the כוורת settles -> added, the
-    // Lime row is left alone.
+    // Next run: the Scoot pending row exists; the הקיוסק settles -> added, the
+    // Scoot row is left alone.
     const next = planActualUpsert(
       [
-        pending("LIME* RIDE RUUL", "2026-12-14", { cleared: false }),
-        card(KAVERET, "2026-12-14", { settledImportedId: "s-kav" }),
+        pending("SCOOT* RIDE ACME", "2026-12-14", { cleared: false }),
+        card(KIOSK, "2026-12-14", { settledImportedId: "s-kav" }),
       ],
-      [existingRow({ id: "r-lime", cleared: false, date: "2026-12-14" })],
+      [existingRow({ id: "r-scoot", cleared: false, date: "2026-12-14" })],
     );
     expect(next.updates).toEqual([]);
     expect(next.adds).toEqual([
@@ -1195,13 +1203,15 @@ describe("card-twin guards: same-amount charges on one card (the ₪6 Lime swall
     // Same batch: superseded -> only the settled row.
     const batch = planActualUpsert(
       [
-        pending("LIME* RIDE RUUL", "2026-12-11"),
-        card("LIME  RIDE RUUL", "2026-12-13", { settledImportedId: "s-lime" }),
+        pending("SCOOT* RIDE ACME", "2026-12-11"),
+        card("SCOOT  RIDE ACME", "2026-12-13", {
+          settledImportedId: "s-scoot",
+        }),
       ],
       [],
     );
     expect(batch.adds).toEqual([
-      expect.objectContaining({ imported_id: "s-lime" }),
+      expect.objectContaining({ imported_id: "s-scoot" }),
     ]);
     // A "טרם נקלט" pending row collapses onto the resolved merchant.
     const placeholder = planActualUpsert(
